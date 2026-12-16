@@ -1,0 +1,1800 @@
+              _tg, _md, e):
+                                        continue
+                                    _d = _cdist(_md, _tp)
+                                    if _d < _bd:
+                                        _bd = _d
+                                        _best = e
+                                if _best is not None:
+                                    claimed_tags.add(
+                                        _best.Tag)
+                                    sp["claimed"] += 1
+                                    pairs.append(
+                                        (_best,
+                                         sp["radius"], sp))
+                                    _fixed += 1
+                                    self.log(
+                                        "镜像参照认领："
+                                        "R{0:.3f} 中心 "
+                                        "({1:.2f}, {2:.2f},"
+                                        " {3:.2f}) 借镜像"
+                                        "孪生已证认领定位"
+                                        .format(
+                                            sp["radius"],
+                                            sp["center"][0],
+                                            sp["center"][1],
+                                            sp["center"][2]))
+                        if _fixed:
+                            lines.append(
+                                "镜像参照修复认领：{0} 条"
+                                "（对称面 轴{1} @ {2:.3f}，"
+                                "借镜像孪生的已证认领）"
+                                .format(_fixed,
+                                        "XYZ"[_ax], _mp))
+                        break
+
+            if _axis_rej[0]:
+                lines.append(
+                    "选边轴线门：剔除偏离圆角轴线的候选"
+                    "边 {0} 条".format(_axis_rej[0]))
+
+            # v176 (case C14h): claim arbitration
+            # post-pass (CIRCLE only; square's claiming
+            # is field-proven and untouched). The v175
+            # field run on PM241249-B05 restored 12/15:
+            # the grouped blend was poisoned by ONE
+            # foreign edge. Reconstruction from the log:
+            # the shoulder's second segment (face 12)
+            # found its own edge already claimed by its
+            # coaxial twin (face 20 -- the two segments
+            # form ONE round, one edge, in the user's
+            # manual result), escalated, and took the
+            # far corner patch's edge (0.68 from its
+            # centre, outside its window); the corner
+            # patch (filler) then fell back to a ball-rim
+            # edge that is NOT in the user's 14-edge
+            # manual blend, and that rim edge failed the
+            # whole group. Three deterministic repairs,
+            # all traced:
+            # 1. An out-of-window (escalated) claim is
+            #    reassigned to the nearest spec that has
+            #    the edge inside its own window at the
+            #    same radius, when one exists.
+            # 2. A corner patch (ball spec, one edge by
+            #    design) left holding two claims after a
+            #    reassignment keeps the nearer one.
+            # 3. A spec left with no claim whose centre
+            #    lies on a claimed same-radius edge
+            #    segment is covered by that edge (the
+            #    coaxial-twin case: one edge restores
+            #    both segments).
+            if mode == "CIRCLE":
+                def _mdist(_p, _q):
+                    if _p is None or _q is None:
+                        return 1e9
+                    return math.sqrt(sum(
+                        (_p[i] - _q[i]) ** 2
+                        for i in range(3)))
+
+                def _seg_dist(_p, _e):
+                    try:
+                        _vs = [(float(_vx.X),
+                                float(_vx.Y),
+                                float(_vx.Z))
+                               for _vx in
+                               _e.GetVertices()]
+                    except Exception:
+                        _vs = []
+                    if len(_vs) != 2:
+                        _m = edge_midpoint(_e)
+                        if _m is None:
+                            return None
+                        return (_mdist(_p, _m), True)
+                    _a, _b = _vs
+                    _ab = [_b[i] - _a[i] for i in range(3)]
+                    _l2 = sum(v * v for v in _ab)
+                    if _l2 < 1e-12:
+                        return (_mdist(_p, _a), True)
+                    _t = sum((_p[i] - _a[i]) * _ab[i]
+                             for i in range(3)) / _l2
+                    _tc = min(1.0, max(0.0, _t))
+                    _q = [_a[i] + _tc * _ab[i]
+                          for i in range(3)]
+                    return (_mdist(_p, _q),
+                            -0.05 <= _t <= 1.05)
+
+                _mids = {}
+                for _pr in pairs:
+                    _mids[_pr[0].Tag] = edge_midpoint(
+                        _pr[0])
+                # Step 1: reassign stolen edges.
+                _order = sorted(
+                    range(len(pairs)),
+                    key=lambda _i: -_mdist(
+                        _mids[pairs[_i][0].Tag],
+                        pairs[_i][2]["center"]))
+                _new_pairs = list(pairs)
+                for _i in _order:
+                    _e, _r, _sp = _new_pairs[_i]
+                    _mid = _mids[_e.Tag]
+                    _d_own = _mdist(_mid, _sp["center"])
+                    if _d_own <= _sp["win"]:
+                        continue
+                    _best_t = None
+                    _best_d = _d_own
+                    for _t in live_specs:
+                        if _t is _sp:
+                            continue
+                        if abs(_t["radius"] - _r) \
+                                >= 0.005:
+                            continue
+                        _dt = _mdist(_mid, _t["center"])
+                        if _dt < _best_d \
+                                and _dt <= _t["win"]:
+                            _best_t = _t
+                            _best_d = _dt
+                    if _best_t is not None:
+                        _sp["claimed"] -= 1
+                        _best_t["claimed"] += 1
+                        _new_pairs[_i] = (
+                            _e, _r, _best_t)
+                        lines.append(
+                            "认领仲裁：边（中点 {0}）原由"
+                            "放宽认领的圆角（中心 {1}，距 "
+                            "{2:.2f} 超窗）改归最近的窗内"
+                            "圆角（中心 {3}，距 {4:.2f}）"
+                            .format(
+                                "{0:.2f}, {1:.2f}, "
+                                "{2:.2f}".format(
+                                    _mid[0], _mid[1],
+                                    _mid[2]),
+                                "{0:.2f}, {1:.2f}, "
+                                "{2:.2f}".format(
+                                    *_sp["center"]),
+                                _d_own,
+                                "{0:.2f}, {1:.2f}, "
+                                "{2:.2f}".format(
+                                    *_best_t["center"]),
+                                _best_d))
+                pairs = _new_pairs
+                # Step 2: a corner patch keeps its
+                # nearer claim.
+                _by_spec = {}
+                for _i, _pr in enumerate(pairs):
+                    _by_spec.setdefault(
+                        id(_pr[2]), []).append(_i)
+                _drop = set()
+                for _sid, _idxs in _by_spec.items():
+                    if len(_idxs) < 2:
+                        continue
+                    _sp = pairs[_idxs[0]][2]
+                    if not _sp.get("ball"):
+                        continue
+                    _idxs.sort(key=lambda _i: _mdist(
+                        _mids[pairs[_i][0].Tag],
+                        _sp["center"]))
+                    for _i in _idxs[1:]:
+                        _drop.add(_i)
+                        _sp["claimed"] -= 1
+                        claimed_tags.discard(
+                            pairs[_i][0].Tag)
+                        _mid = _mids[pairs[_i][0].Tag]
+                        lines.append(
+                            "认领仲裁：角部圆角（中心 "
+                            "{0}）改归后释放较远的认领边"
+                            "（中点 {1}）".format(
+                                "{0:.2f}, {1:.2f}, "
+                                "{2:.2f}".format(
+                                    *_sp["center"]),
+                                "{0:.2f}, {1:.2f}, "
+                                "{2:.2f}".format(
+                                    *_mid)))
+                if _drop:
+                    pairs = [_pr for _i, _pr
+                             in enumerate(pairs)
+                             if _i not in _drop]
+                # Step 3: coaxial-twin cover.
+                for _sp in live_specs:
+                    if _sp["claimed"] > 0:
+                        continue
+                    _c = _sp["center"]
+                    if _c is None:
+                        continue
+                    for _e, _r, _t in pairs:
+                        if _t is _sp:
+                            continue
+                        if abs(_r - _sp["radius"]) \
+                                >= 0.005:
+                            continue
+                        _sd = _seg_dist(_c, _e)
+                        if _sd is None:
+                            continue
+                        if _sd[0] < 0.12 and _sd[1]:
+                            _sp["claimed"] = 1
+                            _sp["covered_by"] = \
+                                _t["tag"]
+                            lines.append(
+                                "认领仲裁：圆角 R{0:.3f}"
+                                "（中心 {1}）与已认领圆角"
+                                "同轴合并，一条边一并恢复"
+                                .format(
+                                    _sp["radius"],
+                                    "{0:.2f}, {1:.2f}, "
+                                    "{2:.2f}".format(
+                                        *_c)))
+                            break
+
+            deferred_balls = []
+            for sp in live_specs:
+                if sp["claimed"] == 0:
+                    _c = sp["center"]
+                    if sp["ball"]:
+                        # v101 (case S7): do not count a
+                        # corner patch as failed yet -- when
+                        # its neighbouring rounds are blended
+                        # in one grouped feature, NX forms
+                        # the corner patch automatically; it
+                        # is verified geometrically after
+                        # the blend below.
+                        deferred_balls.append(sp)
+                    else:
+                        total_fail += 1
+                        lines.append(
+                            "圆角 R{0:.3f} | 未找到恢复边"
+                            "（不能少）| 中心 ({1}) | {2}".format(
+                                sp["radius"],
+                                ("{0:.2f}, {1:.2f}, {2:.2f}"
+                                 .format(_c[0], _c[1], _c[2]))
+                                if _c else "-",
+                                "直圆角"))
+                    # Near-miss diagnostics: the closest
+                    # sharp edges to the unclaimed round,
+                    # with their bordering face types and
+                    # whether another round claimed them.
+                    if _c is not None:
+                        _near = []
+                        for e in sharp_edges:
+                            _m = edge_midpoint(e)
+                            if _m is None:
+                                continue
+                            _d = math.sqrt(sum(
+                                (_m[i] - _c[i]) ** 2
+                                for i in range(3)))
+                            if _d <= 0.6:
+                                _near.append((_d, e, _m))
+                        _near.sort(key=lambda t: t[0])
+                        for _d, e, _m in _near[:3]:
+                            _tn = []
+                            for _t in edge_face_tags(
+                                    self.uf, e):
+                                _r = recs.get(_t)
+                                _tn.append(
+                                    FTYPE_CN.get(
+                                        _r.get("ftype"),
+                                        "?")
+                                    if _r else "?")
+                            self.log(
+                                "未认领圆角附近边：距 "
+                                "{0:.3f} | 边长 {1:.3f} | "
+                                "面 {2} | 中点 ({3:.2f}, "
+                                "{4:.2f}, {5:.2f}) | "
+                                "已被认领 {6}".format(
+                                    _d, _elen(e),
+                                    "+".join(_tn),
+                                    _m[0], _m[1], _m[2],
+                                    e.Tag in claimed_tags))
+                    if sp.get("top_info"):
+                        self.log(
+                            "未认领圆角顶面判定：{0}".format(
+                                sp["top_info"]))
+                    for _why, _el, _rm in (
+                            sp.get("rejects") or [])[:3]:
+                        self.log(
+                            "未认领原因：{0} | 边长 "
+                            "{1:.3f} | 中点 ({2:.2f}, "
+                            "{3:.2f}, {4:.2f})".format(
+                                _why, _el,
+                                _rm[0], _rm[1], _rm[2]))
+            # v169, case C13 (user, 2026-12-02 03:02:
+            # "最左边的顶部 R 角……直接用边倒圆，沿着
+            # 顶部曲线，相切的倒一圈就好了"): blend the
+            # ball corner's CHAIN as one feature before
+            # the cascade. The v168 field run restored
+            # both neighbour rounds per-edge but the
+            # ball's own connector edge failed alone
+            # ("不能应用圆角") and the R0.05 transition
+            # failed with NX's own hint "先对相邻边倒圆"
+            # -- the corner patch is the chain's corner
+            # solution, not a separate edge's blend.
+            # Chain = the ball's claimed pair(s) + every
+            # same-radius claimed pair whose edge has an
+            # endpoint within 0.30 of the ball centre +
+            # any unclaimed, non-original sharp edge
+            # lying wholly within 0.35 of the centre
+            # (the vertex's own edges -- NX's blend
+            # error text asks for "顶点的所有边").
+            if mode == "CIRCLE" and pairs:
+                # v180 (strategy review): normalize the
+                # claim radii -- pairs within 0.0025 of
+                # the dominant radius take the dominant
+                # value. Native cylinders on this part
+                # read R0.101 for a designed R0.100 (the
+                # Y01 counterpart fits R0.1000); grouped
+                # chainsets and tangent pools key on the
+                # exact radius, so the noise splits
+                # groups and breaks tangent chains (v178
+                # solid 2, chain 4). The user's journal
+                # ran ONE 0.1 chainset over these faces.
+                _rcount = {}
+                for _pr in pairs:
+                    _rk = round(_pr[1], 3)
+                    _rcount[_rk] = _rcount.get(_rk, 0) + 1
+                _rdom = max(_rcount,
+                            key=lambda _r: _rcount[_r])
+                _nsnap = 0
+                _npairs = []
+                for _pr in pairs:
+                    if 1e-9 < abs(_pr[1] - _rdom) <= 0.0025:
+                        _npairs.append(
+                            (_pr[0], _rdom, _pr[2]))
+                        _nsnap += 1
+                    else:
+                        _npairs.append(_pr)
+                if _nsnap:
+                    pairs = _npairs
+                    lines.append(
+                        "半径归一：{0} 条认领边半径吸附到"
+                        " R{1:.3f}（拟合/读数噪声）".format(
+                            _nsnap, _rdom))
+            # Atomic via the checked commit: on failure
+            # nothing changes and the cascade below
+            # proceeds exactly as before.
+            if mode == "CIRCLE":
+                # v180 (strategy review): on a closed-ring
+                # body (deleted set carries >= 2 sphere
+                # corners) the corner chains STAND DOWN.
+                # His journal restores that body with ONE
+                # tangent-seeded blend and no chains; the
+                # chains terminate the corners as B-spline
+                # patches instead of true spheres (v178
+                # solid 2: 0/6 spheres) and consume the
+                # claim web before the tangent attempt can
+                # see it whole. With the chains stood
+                # down, the full claim set reaches the
+                # tangent gate below.
+                _skip_chains = False
+                _n_ring_sph = len([
+                    _s for _s in live_specs
+                    if _s.get("ball")
+                    and _s.get("sph_ctr") is not None])
+                if _n_ring_sph >= 2:
+                    _skip_chains = True
+                    lines.append(
+                        "闭环型腔（球面角 {0} 个）：角部链"
+                        "让位于相切成组恢复（手工录制"
+                        "路线）".format(_n_ring_sph))
+                for _bsp in ([] if _skip_chains
+                             else live_specs):
+                    if not _bsp.get("ball"):
+                        continue
+                    if _bsp.get("sphere_cut"):
+                        continue
+                    _bc = _bsp.get("sph_ctr")
+                    if _bc is None:
+                        continue
+                    _chain = []
+                    for _pr in pairs:
+                        _esp = _pr[2]
+                        if _esp is None:
+                            continue
+                        if _esp is _bsp:
+                            _chain.append(_pr)
+                            continue
+                        if abs(_pr[1] - _bsp["radius"]) \
+                                > 0.0025:
+                            continue
+                        _hit = False
+                        try:
+                            for _vx in _pr[0] \
+                                    .GetVertices():
+                                _vp = (float(_vx.X),
+                                       float(_vx.Y),
+                                       float(_vx.Z))
+                                if math.sqrt(sum(
+                                        (_vp[i] - _bc[i])
+                                        ** 2
+                                        for i in range(3))) \
+                                        <= 0.30:
+                                    _hit = True
+                                    break
+                        except Exception:
+                            pass
+                        if _hit:
+                            # v179 (case C18): snap the
+                            # pair's radius to the ball
+                            # spec's radius. A tangent
+                            # chainset demands ONE radius;
+                            # the field chain that mixed
+                            # a native R0.101 (fit/read
+                            # noise on a designed R0.100)
+                            # with R0.100 pairs failed
+                            # verbatim with "相切边必须具
+                            # 有相同的半径值" (v178 solid
+                            # 2, chain 4). The user's own
+                            # journal ran a single 0.1
+                            # chainset over the same
+                            # faces.
+                            if abs(_pr[1]
+                                   - _bsp["radius"]) > 1e-9:
+                                _chain.append(
+                                    (_pr[0],
+                                     _bsp["radius"],
+                                     _pr[2]))
+                            else:
+                                _chain.append(_pr)
+                    _ctags = set(_pr[0].Tag
+                                 for _pr in _chain)
+                    for _e in sharp_edges:
+                        if _e.Tag in claimed_tags \
+                                or _e.Tag in _ctags:
+                            continue
+                        _tg = edge_face_tags(
+                            self.uf, _e)
+                        if len(_tg) != 2:
+                            continue
+                        _md = edge_midpoint(_e)
+                        if _md is None:
+                            continue
+                        if _is_original(_tg, _md, _e):
+                            continue
+                        _okv = True
+                        try:
+                            _vps = [(float(_vx.X),
+                                     float(_vx.Y),
+                                     float(_vx.Z))
+                                    for _vx in
+                                    _e.GetVertices()]
+                        except Exception:
+                            _vps = []
+                        if len(_vps) != 2:
+                            continue
+                        for _vp in _vps:
+                            if math.sqrt(sum(
+                                    (_vp[i] - _bc[i])
+                                    ** 2
+                                    for i in range(3))) \
+                                    > 0.35:
+                                _okv = False
+                                break
+                        if not _okv:
+                            continue
+                        _chain.append(
+                            (_e, _bsp["radius"], _bsp))
+                        _ctags.add(_e.Tag)
+                        lines.append(
+                            "角部链式倒圆：补入顶点边"
+                            "（中点 {0:.2f}, {1:.2f}, "
+                            "{2:.2f}）".format(
+                                _md[0], _md[1], _md[2]))
+                    if len(_chain) >= 2:
+                        try:
+                            # v209 (photo 2026-12-10,
+                            # first tooth): manual
+                            # journal seeds ONE arc
+                            # edge with tangent rule;
+                            # dumb 4-edge chain left a
+                            # bulging corner patch.
+                            _seed = min(
+                                _chain,
+                                key=lambda _pr: (
+                                    9e9 if edge_midpoint(
+                                        _pr[0]) is None
+                                    else sum(
+                                        (edge_midpoint(
+                                            _pr[0])[i]
+                                         - _bc[i]) ** 2
+                                        for i in range(3))))
+                            try:
+                                # v211: tangent may
+                                # propagate past chain
+                                # (v209 log: extra
+                                # round consumed, later
+                                # restore failed).
+                                # Face-delta guard +
+                                # rollback to dumb.
+                                _fb = sum(
+                                    len(_b.GetFaces())
+                                    for _b in
+                                    bodies.values()
+                                    if _b is not None)
+                                apply_reblends(
+                                    work, _chain,
+                                    manual_settings=True,
+                                    seed_edges=[_seed[0]],
+                                    seed_radius=_bsp[
+                                        "radius"])
+                                _fa = sum(
+                                    len(_b.GetFaces())
+                                    for _b in
+                                    bodies.values()
+                                    if _b is not None)
+                                # v213 (photo): guard
+                                # rollback lost the R;
+                                # accept propagation,
+                                # prune stale pairs
+                                # below instead.
+                                if _fa - _fb > \
+                                        len(_chain) + 1:
+                                    lines.append(
+                                        "角部链式倒圆：相切"
+                                        "传播 {0} 面，接受"
+                                        "并清理失效认领边"
+                                        .format(_fa - _fb))
+                                _n = len(_chain)
+                                lines.append(
+                                    "角部链式倒圆：单种子"
+                                    "相切法（手工 journal）")
+                            except Exception as _texc:
+                                lines.append(
+                                    "角部链式倒圆：单种子相切"
+                                    "失败（{0}），走哑规则"
+                                    .format(_texc))
+                                _n = apply_reblends(
+                                    work, _chain,
+                                    manual_settings=True)
+                        except Exception as _exc:
+                            lines.append(
+                                "角部链式倒圆失败（{0}），"
+                                "走常规恢复".format(_exc))
+                            _n = 0
+                        if _n:
+                            _live_etags = set()
+                            for _b in bodies.values():
+                                if _b is None:
+                                    continue
+                                try:
+                                    for _e in _b.GetEdges():
+                                        _live_etags.add(
+                                            _e.Tag)
+                                except Exception:
+                                    pass
+                            pairs = [
+                                _pr for _pr in pairs
+                                if _pr[0].Tag not in
+                                _ctags
+                                and (not _live_etags
+                                     or _pr[0].Tag in
+                                     _live_etags)]
+                            lines.append(
+                                "角部链式倒圆完成：{0} 条"
+                                "边一次成型".format(_n))
+                            if self._sphere_present(
+                                    bodies, _bc,
+                                    _bsp["radius"]):
+                                lines.append(
+                                    "角部链式倒圆：球面"
+                                    "已检出")
+                                _bsp["chain_done"] = True
+            _pair_groups = [pairs]
+            if mode == "SQUARE_NEW":
+                _zone_map = {}
+                for _zr in round_recs:
+                    _zone_map[_zr["face"].Tag] = \
+                        _zr.get("zone", "top")
+                def _pair_zone(_pr):
+                    _sp = _pr[2]
+                    if _sp is None or _sp.get("ball"):
+                        return "top"
+                    return _zone_map.get(_sp["tag"], "top")
+                _pair_groups = [
+                    [_pr for _pr in pairs
+                     if _pair_zone(_pr) == "side"],
+                    [_pr for _pr in pairs
+                     if _pair_zone(_pr) == "top"]]
+                _pair_groups = [g for g in _pair_groups if g]
+            _cl_member_tags = set()
+            if mode == "SQUARE_NEW" and (
+                    _sq_sph_down or _sq_patch_down):
+                # v186 (case S15): corner clusters. The
+                # rounds neighbouring one stood-down
+                # sphere restore in ONE blend feature,
+                # ahead of the zone groups, so the
+                # kernel solves the corner jointly and
+                # the sphere patch forms true --
+                # sequential features left cylinder
+                # roll-overs on NEW-FX. Clusters merge
+                # where they share a round (a rim
+                # segment between two corner spheres).
+                _down = [_sp for _sp in live_specs
+                         if id(_sp) in _sq_sph_down
+                         or id(_sp) in _sq_patch_down]
+                # v187 (case S15): membership from the
+                # pipeline's maintained adjacency map
+                # (nbrs_by_tag), unioned with the spec's
+                # own nbr_tags. The v186 field run
+                # formed FOUR clusters instead of two:
+                # the shared rim segments never matched
+                # through spec nbr_tags alone, so no
+                # corner's three rounds ever shared one
+                # feature and the spheres formed 0/4
+                # again. Membership is traced per
+                # cluster so a mismatch is visible.
+                # v188 (case S15): the v187 trace
+                # showed each sphere matching ONLY its
+                # vertical round -- the rim segments
+                # are short faces whose specs carry
+                # pair=None (patch-form specs, claimed
+                # through the footprint path), so the
+                # pair-only filter dropped them.
+                # Membership now accepts any non-ball
+                # round spec adjacent to the sphere;
+                # its claimed edge (however claimed)
+                # joins the cluster group.
+                # v189 (case S15): third adjacency
+                # source -- the pre-delete snapshot of
+                # EVERY body edge (orig_edges, tag
+                # pairs), which no parameter-removal
+                # stage ever remaps. The v187/v188
+                # traces showed the maintained map and
+                # the spec records both reporting only
+                # the vertical round per sphere; the
+                # snapshot is the ground truth of the
+                # original topology. Per-source counts
+                # are traced so the broken source is
+                # visible either way.
+                _orig_adj = {}
+                for _ok_key, _omid, _ov in orig_edges:
+                    _orig_adj.setdefault(
+                        _ok_key[0], set()).add(_ok_key[1])
+                    _orig_adj.setdefault(
+                        _ok_key[1], set()).add(_ok_key[0])
+                _member_tags = []
+                for _sp in _down:
+                    _a1 = set(
+                        nbrs_by_tag.get(_sp["tag"], set()))
+                    _a2 = set(_sp.get("nbr_tags") or [])
+                    _a3 = set(
+                        _orig_adj.get(_sp["tag"], set()))
+                    _adj = _a1 | _a2 | _a3
+                    # v190 (case S15): the v189 trace
+                    # acquitted all three adjacency
+                    # sources (3-4 neighbours each) --
+                    # the FILTER was the culprit again:
+                    # the short rim segments are
+                    # patch-form specs with ball=True,
+                    # so "not ball" dropped them.
+                    # Members are all adjacent round
+                    # specs that are not themselves
+                    # true spheres (sph_ctr is None),
+                    # pair-form or patch-form alike.
+                    _mt = [
+                        _t for _t in _adj
+                        if _t in spec_by_tag
+                        and _t != _sp["tag"]
+                        and spec_by_tag[_t].get(
+                            "sph_ctr") is None]
+                    _member_tags.append(_mt)
+                    _sc = _sp.get("center")
+                    lines.append(
+                        "角部 ({0})：邻接 维护图 {1} / "
+                        "规格 {2} / 原始边 {3}，入簇 {4} 个"
+                        .format(
+                            ("{0:.2f}, {1:.2f}, {2:.2f}"
+                             .format(_sc[0], _sc[1], _sc[2]))
+                            if _sc else "-",
+                            len(_a1), len(_a2), len(_a3),
+                            len(_mt)))
+                _roots = list(range(len(_down)))
+
+                def _find(_x):
+                    while _roots[_x] != _x:
+                        _roots[_x] = _roots[_roots[_x]]
+                        _x = _roots[_x]
+                    return _x
+
+                _tag_owner = {}
+                for _si, _mt in enumerate(_member_tags):
+                    for _t in _mt:
+                        if _t in _tag_owner:
+                            _ra = _find(_si)
+                            _rb = _find(_tag_owner[_t])
+                            if _ra != _rb:
+                                _roots[_ra] = _rb
+                        else:
+                            _tag_owner[_t] = _si
+                _cl_map = {}
+                for _si, _mt in enumerate(_member_tags):
+                    _cl_map.setdefault(
+                        _find(_si), set()).update(_mt)
+                _cl_groups = []
+                _used = set()
+                for _tags in _cl_map.values():
+                    _cl_member_tags.update(_tags)
+                for _tags in _cl_map.values():
+                    _grp = [_pr for _pr in pairs
+                            if _pr[2] is not None
+                            and _pr[2]["tag"] in _tags]
+                    if _grp:
+                        _cl_groups.append(_grp)
+                        _used.update(
+                            _pr[0].Tag for _pr in _grp)
+                for _gi, _grp in enumerate(_cl_groups):
+                    _cs = []
+                    for _pr in _grp:
+                        _cc = _pr[2].get("center")
+                        if _cc:
+                            _cs.append(
+                                "({0:.2f}, {1:.2f}, "
+                                "{2:.2f})".format(
+                                    _cc[0], _cc[1], _cc[2]))
+                    lines.append(
+                        "角部簇 {0}：成员圆角 {1} 个 "
+                        "{2}".format(
+                            _gi + 1, len(_grp),
+                            " ".join(_cs)))
+                if _cl_groups:
+                    _pair_groups = [
+                        [_pr for _pr in _g
+                         if _pr[0].Tag not in _used]
+                        for _g in _pair_groups]
+                    _pair_groups = [
+                        g for g in _pair_groups if g]
+                    _pair_groups = (_cl_groups
+                                    + _pair_groups)
+                    lines.append(
+                        "方形缩放：角部簇 {0} 组先行成组"
+                        "恢复（角部共同形成）".format(
+                            len(_cl_groups)))
+            # v129 diagnostic (case S11): the frustum
+            # cluster's claimed edges, on record.
+            for _pr in pairs:
+                _sp = _pr[2]
+                if _sp is None or not _sp.get("center"):
+                    continue
+                if _sp["tag"] not in _cl_member_tags:
+                    continue
+                _cc = _sp["center"]
+                _em = edge_midpoint(_pr[0])
+                lines.append(
+                    "认领[簇] R{0:.3f} | 中心 ({1}) | 边中点 "
+                    "({2}) | 边长 {3:.2f}".format(
+                        _pr[1],
+                        "{0:.2f}, {1:.2f}, {2:.2f}".format(
+                            _cc[0], _cc[1], _cc[2]),
+                        ("{0:.2f}, {1:.2f}, {2:.2f}".format(
+                            _em[0], _em[1], _em[2]))
+                        if _em else "-",
+                        _elen(_pr[0])))
+            # v142: snapshot every claimed restore edge's
+            # midpoint/length BEFORE the blend cascade.
+            # A successful neighbour blend can consume a
+            # claimed edge object; the dead reference then
+            # fails with "未定义目标实体" even though a
+            # geometrically identical edge exists on the
+            # current body. The cascade re-finds such edges
+            # from this snapshot (the S13 remedy, applied
+            # to rounds).
+            _pair_snap = {}
+            for _pg in _pair_groups:
+                for _pr in _pg:
+                    try:
+                        _pair_snap[_pr[0].Tag] = (
+                            edge_midpoint(_pr[0]),
+                            _elen(_pr[0]))
+                    except Exception:
+                        pass
+
+            def _refind_pair(_pr):
+                _snap = _pair_snap.get(_pr[0].Tag)
+                if not _snap or _snap[0] is None:
+                    return None
+                _mid0, _len0 = _snap
+                _best = None
+                _bestd = 0.25
+                for _bk in bodies:
+                    _bb = bodies[_bk]
+                    if _bb is None:
+                        continue
+                    try:
+                        _bfs = _bb.GetFaces()
+                    except Exception:
+                        continue
+                    for _f in _bfs:
+                        try:
+                            _fes = _f.GetEdges()
+                        except Exception:
+                            continue
+                        for _e in _fes:
+                            try:
+                                if _e.Tag in _pair_snap \
+                                        and _e.Tag != _pr[0].Tag:
+                                    continue
+                            except Exception:
+                                pass
+                            _m = edge_midpoint(_e)
+                            if _m is None:
+                                continue
+                            _d = math.sqrt(sum(
+                                (_m[i] - _mid0[i]) ** 2
+                                for i in range(3)))
+                            if _d > _bestd:
+                                continue
+                            if _len0:
+                                _l = _elen(_e)
+                                if _l < 0.35 * _len0 \
+                                        or _l > 3.0 * _len0:
+                                    continue
+                            _best = _e
+                            _bestd = _d
+                if _best is None:
+                    return None
+                return (_best, _pr[1], _pr[2])
+
+            for pairs in _pair_groups:
+                if pairs:
+                    # All restored rounds go into the grouped
+                    # blend at once (one feature per radius
+                    # inside apply_reblends), so corners where
+                    # edges meet form proper corner patches.
+                    # Auto-adaptation, blend stage (v75): a
+                    # grouped-blend failure is a KNOWN problem
+                    # with known remedies -- retry split by
+                    # level, then per edge -- until it
+                    # completes or the remedies run out.
+                    # v143, case C13: corner-patch specs
+                    # (ball=True -- spheres and small blend
+                    # patches) whose claimed edge is a short
+                    # connector stub (< 1.2x radius) are held
+                    # OUT of the grouped blend. In SQUARE
+                    # these specs claim nothing and the ball
+                    # forms as the corner solution of the
+                    # neighbouring rounds' grouped blend; in
+                    # CIRCLE the stub went in, the group
+                    # failed on it, and the per-edge retries
+                    # could not terminate the blend either
+                    # (field logs 2026-11-30). The stubs are
+                    # resolved after the cascade: formed-by-
+                    # neighbours first (geometric check, the
+                    # deferred_balls test), their own stub
+                    # edge only as a last resort.
+                    _stub_pairs = []
+                    _main_pairs = []
+                    for _pr in pairs:
+                        _sp = _pr[2]
+                        # v147: when the corner's
+                        # chamfers were deferred (ball
+                        # corner, rounds first), do NOT
+                        # hold the ball stubs out of the
+                        # grouped blend -- with no
+                        # chamfer face to terminate
+                        # against, the neighbouring
+                        # rounds' blends cannot
+                        # terminate at the corner vertex
+                        # without the stub edge in the
+                        # same feature (v146 circle log:
+                        # "不能终止圆角面。添加相邻的相
+                        # 切边或顶点的所有边"). The stub
+                        # hold-out stays for the
+                        # chamfers-first state it was
+                        # built for (v142/v143).
+                        if _sp is not None \
+                                and _sp.get("ball") \
+                                and not _ball_defer \
+                                and _elen(_pr[0]) \
+                                < 1.2 * _pr[1]:
+                            _stub_pairs.append(_pr)
+                        else:
+                            _main_pairs.append(_pr)
+                    if _stub_pairs:
+                        _stub_msg = (
+                            "自动适应：角部短连接边 {0} 条"
+                            "暂不入组，先由相邻圆角成组形成"
+                            "角部".format(len(_stub_pairs)))
+                        self.log(_stub_msg)
+                        lines.append(_stub_msg)
+                        adapt_count += 1
+                        pairs = _main_pairs
+                    _pre_restored = 0
+                    # v198 (case C26): the >= 8 claim
+                    # threshold kept SMALL closed-ring
+                    # bodies out of the tangent route
+                    # entirely -- the NEW-FX teeth
+                    # (5 claims, 2 sphere corners)
+                    # never attempted the user's own
+                    # recorded restore, fell to the
+                    # dumb cascade, and their corners
+                    # closed by cylinder intersection.
+                    # A body with >= 2 true-sphere
+                    # corners IS the closed-ring
+                    # signature (the chain stand-down
+                    # gate already uses it); the
+                    # face-count cap + rollback inside
+                    # remains the runaway guard.
+                    _n_sph_pre = len([
+                        _sp for _sp in live_specs
+                        if _sp.get("ball")
+                        and _sp.get("sph_ctr")
+                        is not None])
+                    if mode == "CIRCLE" and (
+                            len(pairs)
+                            + len(_stub_pairs) >= 8
+                            or _n_sph_pre >= 2):
+                        # v177 (case C16): a claim network
+                        # of closed rings restores the
+                        # user's own way (journal 2,
+                        # PM241249-B05 solid 2): ONE
+                        # tangent rule, a few spread seeds,
+                        # the dominant radius -- the
+                        # kernel's propagation walks the
+                        # rings and terminates the corner
+                        # spheres/tori itself, which the
+                        # dumb enumeration cannot do (v176
+                        # solid 2: grouped blend failed,
+                        # 9 per-edge failures, 5 of 6
+                        # corner spheres never formed).
+                        # His rule allows tangent chains
+                        # for closed loops only. The gate
+                        # is the deleted set's sphere
+                        # corners plus the claim graph's
+                        # cycle fraction: corner spheres
+                        # have no claimable edge of their
+                        # own and form only when the blend
+                        # terminates across the corner --
+                        # exactly what the ring propagation
+                        # does and the dumb enumeration
+                        # cannot (v176 solid 2). Solid 1
+                        # deletes no sphere corner, so it
+                        # never enters here and keeps the
+                        # proven dumb grouped blend. The
+                        # result is verified by face-count
+                        # delta with rollback on overshoot
+                        # (the v173 lesson: unverified
+                        # tangent rolled over the whole
+                        # body).
+                        _frac, _ncyc, _ne = \
+                            _claim_cycle_fraction(
+                                pairs + _stub_pairs)
+                        _n_sph = len([
+                            _sp for _sp in live_specs
+                            if _sp.get("ball")
+                            and _sp.get("sph_ctr")
+                            is not None])
+                        _gate_msg = (
+                            "闭环判定：认领边 {0} 条，环上"
+                            " {1} 条（{2:.0%}），球面角"
+                            " {3} 个".format(
+                                _ne, _ncyc, _frac, _n_sph))
+                        self.log(_gate_msg)
+                        lines.append(_gate_msg)
+                        if _n_sph >= 2:
+                            # v179 (case C18): the gate is
+                            # the DELETED SET's signature
+                            # (>= 2 sphere corners -- the
+                            # closed-ring body's mark), no
+                            # longer the claim graph's
+                            # cycle fraction. Field proof
+                            # (v178, solid 2): the stub
+                            # split ran first and cut the
+                            # claim set to 7, so the v177
+                            # gate was never even
+                            # evaluated; and the fraction
+                            # measures the post-chain
+                            # remainder graph, not the
+                            # shape. The fraction stays in
+                            # the log line as information.
+                            # The face-count cap + rollback
+                            # remains the runaway guard
+                            # (the v173 lesson).
+                            _radii = {}
+                            for _pr in pairs:
+                                _radii.setdefault(
+                                    round(_pr[1], 3),
+                                    []).append(_pr)
+                            _r_dom = max(
+                                _radii,
+                                key=lambda _r: len(
+                                    _radii[_r]))
+                            _pool = [_pr for _pr in
+                                     pairs + _stub_pairs
+                                     if abs(_pr[1] - _r_dom)
+                                     <= 0.0025]
+                            _seeds = _spread_seed_edges(
+                                _pool)
+                            if _seeds and len(_pool) >= 3:
+                                _n_pool_specs = len({
+                                    id(_pr[2])
+                                    for _pr in _pool
+                                    if _pr[2] is not None})
+                                _cap = (_n_pool_specs
+                                        + len(deferred_balls)
+                                        + 8)
+                                _nf0 = sum(
+                                    len(_b.GetFaces())
+                                    for _b in
+                                    bodies.values())
+                                _sess = self.session
+                                _mk = _sess.SetUndoMark(
+                                    NXOpen.Session
+                                    .MarkVisibility
+                                    .Invisible,
+                                    "LUX tangent attempt")
+                                _tan_ok = False
+                                _df = 0
+                                try:
+                                    apply_reblends(
+                                        work, _pool,
+                                        tangent=True,
+                                        manual_settings=True,
+                                        log=self.log,
+                                        seed_edges=_seeds,
+                                        seed_radius=_r_dom)
+                                    _nf1 = sum(
+                                        len(_b.GetFaces())
+                                        for _b in
+                                        bodies.values())
+                                    _df = _nf1 - _nf0
+                                    if 0 < _df <= _cap:
+                                        _tan_ok = True
+                                    else:
+                                        _over_msg = (
+                                            "相切成组倒圆面数"
+                                            "异常（+{0}，上限"
+                                            " {1}），回滚改走"
+                                            "逐边组".format(
+                                                _df, _cap))
+                                        self.log(_over_msg)
+                                        lines.append(_over_msg)
+                                except Exception as _exc:
+                                    _tfail_msg = (
+                                        "相切成组倒圆失败"
+                                        "（{0}），回滚改走"
+                                        "逐边组".format(
+                                            _exc))
+                                    self.log(_tfail_msg)
+                                    lines.append(_tfail_msg)
+                                if _tan_ok:
+                                    _pre_restored = \
+                                        len(_pool)
+                                    _pool_ids = {
+                                        id(_q)
+                                        for _q in _pool}
+                                    pairs = [
+                                        _pr for _pr in pairs
+                                        if id(_pr)
+                                        not in _pool_ids]
+                                    _stub_pairs = [
+                                        _pr for _pr
+                                        in _stub_pairs
+                                        if id(_pr)
+                                        not in _pool_ids]
+                                    _tok_msg = (
+                                        "相切成组倒圆完成："
+                                        "种子 {0} 条（R{1}），"
+                                        "面数 +{2}".format(
+                                            len(_seeds),
+                                            _r_dom, _df))
+                                    self.log(_tok_msg)
+                                    lines.append(_tok_msg)
+                                    try:
+                                        _sess.DeleteUndoMark(
+                                            _mk)
+                                    except Exception:
+                                        pass
+                                else:
+                                    try:
+                                        _sess.UndoToMark(
+                                            _mk, None)
+                                    except Exception:
+                                        pass
+                                    try:
+                                        _sess.DeleteUndoMark(
+                                            _mk)
+                                    except Exception:
+                                        pass
+                    _restored = None
+                    _cascaded = False
+                    _tan_full = False
+                    if _pre_restored and not pairs:
+                        _restored = _pre_restored
+                        _tan_full = True
+                    if _restored is None:
+                        try:
+                            # v174 (case C14f): in CIRCLE the
+                            # grouped blend is the user's
+                            # re-recorded manual restore
+                            # (journal 2, 2026-12-03): DUMB
+                            # rules on exactly the claimed
+                            # edges -- his 14 dumb edges match
+                            # the program's 14 claims edge for
+                            # edge -- with his dialog's builder
+                            # settings. NO tangent propagation:
+                            # "不是封闭的型腔，不要用相切曲线"
+                            # (v173's tangent grouped blend
+                            # rolled over the whole body: 69
+                            # faces, volume grew past the
+                            # original). The cascade below is
+                            # the fallback, as before.
+                            _restored = apply_reblends(
+                                work, pairs,
+                                tangent=False,
+                                manual_settings=(
+                                    mode in ("CIRCLE", "SQUARE_NEW")),
+                                log=(self.log
+                                     if mode == "CIRCLE"
+                                     else None))
+                        except Exception as exc:
+                            _gf_msg = (
+                                "自动适应：整组倒圆失败"
+                                "（{0}），按层拆分重试"
+                                .format(exc))
+                            self.log(_gf_msg)
+                            lines.append(_gf_msg)
+                            adapt_count += 1
+                            _cascaded = True
+                    # v198 (case C26): with-stubs
+                    # retry. The stub hold-out
+                    # (v147) was built for a
+                    # chamfer-deferred state; on the
+                    # NEW-FX teeth (no chamfers at
+                    # all) it stripped the group to
+                    # the 3 rim edges, and that group
+                    # fails with blend overlap --
+                    # while the user's manual blend
+                    # of the same post-offset body
+                    # succeeds (his STEP, 2026-12-04:
+                    # rims restored, corners closed
+                    # by small blend patches). His
+                    # feature evidently carries the
+                    # corner's own edges too (NX's
+                    # own error text: "add all edges
+                    # at the vertex"). Retry the
+                    # group WITH this group's stub
+                    # pairs before any splitting.
+                    if _restored is None \
+                            and mode == "CIRCLE" \
+                            and _stub_pairs:
+                        try:
+                            _wn = apply_reblends(
+                                work,
+                                pairs + _stub_pairs,
+                                tangent=False,
+                                manual_settings=True,
+                                log=self.log)
+                        except Exception:
+                            _wn = 0
+                        if _wn and _wn >= len(pairs) \
+                                + len(_stub_pairs):
+                            _restored = _wn
+                            pairs = pairs + _stub_pairs
+                            _stub_pairs = []
+                            adapt_count += 1
+                            lines.append(
+                                "自动适应：去桩整组失败，"
+                                "带角部短连接边整组重试"
+                                "成功（{0} 条边）"
+                                .format(_wn))
+                    # v197 (case C26): rounds-only
+                    # retry. On the NEW-FX teeth the
+                    # grouped blend of all 5 claims
+                    # failed with "blend faces
+                    # overlap": the pool carried the
+                    # two true-sphere patches' 0.03
+                    # connector stubs, and a 0.03 edge
+                    # cannot carry an R0.05 blend --
+                    # the stubs poison the group. The
+                    # sphere corner is the kernel's
+                    # simultaneous corner solution of
+                    # its three rounds (Parasolid FD:
+                    # a piece of sphere at the vertex),
+                    # never a blend of the patch's own
+                    # rim stub -- square's clusters
+                    # (v186+) never include stub pairs
+                    # for exactly this reason, and
+                    # their spheres survive. Retry the
+                    # group with ONLY the real round
+                    # pairs; the ball specs are then
+                    # judged by formation (strict
+                    # verdict + backstop gate).
+                    if _restored is None \
+                            and mode == "CIRCLE":
+                        _stub_ps = [
+                            _pr for _pr in pairs
+                            if _pr[2] is not None
+                            and _pr[2].get("sph_ctr")
+                            is not None]
+                        _round_ps = [
+                            _pr for _pr in pairs
+                            if _pr not in _stub_ps]
+                        if _stub_ps and len(_round_ps) >= 2:
+                            try:
+                                _rn = apply_reblends(
+                                    work, _round_ps,
+                                    tangent=False,
+                                    manual_settings=True,
+                                    log=self.log)
+                            except Exception:
+                                _rn = 0
+                            if _rn and _rn >= len(
+                                    _round_ps):
+                                _restored = _rn
+                                pairs = _round_ps
+                                adapt_count += 1
+                                lines.append(
+                                    "自动适应：整组含球面角"
+                                    "短桩边，去桩成组重试"
+                                    "成功（{0} 条圆角边，角部"
+                                    "由成组角部解形成）"
+                                    .format(_rn))
+                    _cascade_pairs = pairs
+                    if _restored is None \
+                            and mode == "CIRCLE" \
+                            and len(pairs) >= 4:
+                        # v179 (case C18): cluster-first
+                        # cascade. Field proof (solid 1
+                        # at -0.04, v177 AND v178): the
+                        # two B-spline corner patches
+                        # beside the kept ball failed
+                        # EVERY per-edge retry with
+                        # "Unable to terminate... Blend
+                        # adjacent edges first" -- even
+                        # after their neighbours were
+                        # blended -- because a corner
+                        # patch of this kind only exists
+                        # as the SIMULTANEOUS corner
+                        # solution of its cluster (the
+                        # user's manual restore is one
+                        # feature for the whole body).
+                        # Before splitting by level,
+                        # partition the claims into
+                        # shared-vertex clusters and try
+                        # each multi-pair cluster as ONE
+                        # feature; only the pairs that
+                        # still fail go on to the level /
+                        # per-edge cascade.
+                        def _cvts(_e):
+                            try:
+                                return [
+                                    (float(_v.X),
+                                     float(_v.Y),
+                                     float(_v.Z))
+                                    for _v in
+                                    _e.GetVertices()]
+                            except Exception:
+                                return []
+
+                        _parent = list(range(len(pairs)))
+
+                        def _find(_i):
+                            while _parent[_i] != _i:
+                                _parent[_i] = \
+                                    _parent[_parent[_i]]
+                                _i = _parent[_i]
+                            return _i
+
+                        _vts = [_cvts(_pr[0])
+                                for _pr in pairs]
+                        for _i in range(len(pairs)):
+                            for _j in range(
+                                    _i + 1, len(pairs)):
+                                _sh = False
+                                for _va in _vts[_i]:
+                                    for _vb in _vts[_j]:
+                                        if math.sqrt(sum(
+                                                (_va[_k]
+                                                 - _vb[_k])
+                                                ** 2
+                                                for _k
+                                                in range(
+                                                    3))) \
+                                                < 0.02:
+                                            _sh = True
+                                            break
+                                    if _sh:
+                                        break
+                                if _sh:
+                                    _ri, _rj = (_find(_i),
+                                                _find(_j))
+                                    if _ri != _rj:
+                                        _parent[_ri] = _rj
+                        _clusters = {}
+                        for _i, _pr in enumerate(pairs):
+                            _clusters.setdefault(
+                                _find(_i), []).append(_pr)
+                        _done_n = 0
+                        _remain = []
+                        _nclus_ok = 0
+                        for _cl in _clusters.values():
+                            if len(_cl) < 2:
+                                _remain.extend(_cl)
+                                continue
+                            try:
+                                _done_n += apply_reblends(
+                                    work, _cl,
+                                    manual_settings=True)
+                                _nclus_ok += 1
+                            except Exception:
+                                _remain.extend(_cl)
+                        if _nclus_ok:
+                            lines.append(
+                                "自动适应：相连簇成组倒圆"
+                                "成功 {0} 簇（角部同时解算）"
+                                .format(_nclus_ok))
+                            adapt_count += 1
+                            _cascade_pairs = _remain
+                            _cluster_done = _done_n
+                        else:
+                            _cluster_done = 0
+                    else:
+                        _cluster_done = 0
+                    if _restored is None:
+                        _by_lvl = {}
+                        for _pr in _cascade_pairs:
+                            _sp = _pr[2]
+                            _lv = 0 if (_sp is not None
+                                        and _sp["tag"]
+                                        in upper_tags) else 1
+                            _by_lvl.setdefault(
+                                _lv, []).append(_pr)
+                        _done_n = _cluster_done
+                        _left = []
+                        for _lv in sorted(_by_lvl):
+                            try:
+                                _done_n += apply_reblends(
+                                    work, _by_lvl[_lv],
+                                    manual_settings=(
+                                        mode in ("CIRCLE", "SQUARE_NEW")))
+                            except Exception:
+                                _left.extend(_by_lvl[_lv])
+                        if _left:
+                            self.log(
+                                "自动适应：按层倒圆仍有 {0} 条"
+                                "边失败，逐条重试".format(
+                                    len(_left)))
+                            adapt_count += 1
+                            _failed = []
+                            for _pr in _left:
+                                try:
+                                    _done_n += apply_reblends(
+                                        work, [_pr],
+                                        manual_settings=(
+                                            mode in ("CIRCLE", "SQUARE_NEW")))
+                                except Exception as exc2:
+                                    # v142: re-find a stale
+                                    # claimed edge
+                                    # geometrically and
+                                    # retry once before
+                                    # giving up on the spec.
+                                    _rp = _refind_pair(_pr)
+                                    if _rp is not None:
+                                        self.log(
+                                            "自动适应：圆角 "
+                                            "R{0:.3f} 恢复边已"
+                                            "失效，按几何位置"
+                                            "找回重试".format(
+                                                _pr[1]))
+                                        adapt_count += 1
+                                        try:
+                                            _done_n += \
+                                                apply_reblends(
+                                                    work, [_rp],
+                                                    manual_settings=(
+                                                        mode
+                                                        in ("CIRCLE", "SQUARE_NEW")))
+                                            continue
+                                        except Exception as exc4:
+                                            exc2 = exc4
+                                    _failed.append([_pr, exc2])
+                            if len(_failed) > 1:
+                                # v127 (case S11): corner
+                                # clusters form JOINTLY -- the
+                                # S7 lesson. A spec that
+                                # poisoned the zone group may
+                                # succeed on its own; the
+                                # cluster specs left behind
+                                # still need each other. One
+                                # regrouped retry of the
+                                # still-failed pairs before
+                                # they are reported.
+                                self.log(
+                                    "自动适应：逐条失败的圆角 "
+                                    "{0} 条成组重试（角簇成组"
+                                    "成形）".format(len(_failed)))
+                                adapt_count += 1
+                                try:
+                                    _done_n += apply_reblends(
+                                        work,
+                                        [_refind_pair(_f[0])
+                                         or _f[0]
+                                         for _f in _failed],
+                                        manual_settings=(
+                                            mode in ("CIRCLE", "SQUARE_NEW")))
+                                    _failed = []
+                                except Exception:
+                                    _still = []
+                                    for _f in _failed:
+                                        try:
+                                            _done_n += \
+                                                apply_reblends(
+                                                    work,
+                                                    [_f[0]],
+                                                    manual_settings=(
+                                                        mode
+                                                        in ("CIRCLE", "SQUARE_NEW")))
+                                        except Exception as exc3:
+                                            # v142: one
+                                            # geometric
+                                            # re-find retry
+                                            # here too.
+                                            _rp = _refind_pair(
+                                                _f[0])
+                                            if _rp is not None:
+                                                try:
+                                                    _done_n += \
+                                                        apply_reblends(
+                                                            work,
+                                                            [_rp],
+                                                            manual_settings=(
+                                                                mode
+                                                                in ("CIRCLE", "SQUARE_NEW")))
+                                                    continue
+                                                except Exception as exc5:
+                                                    exc3 = exc5
+                                            _still.append(
+                                                [_f[0], exc3])
+                                    _failed = _still
+                            if _failed and mode == "CIRCLE":
+                                # v178 (case C17): error-driven
+                                # adaptation rungs, CIRCLE only
+                                # (nx_edge_blend_study.md). The
+                                # -0.04 run on PM241249-B05
+                                # solid 1: the grouped blend
+                                # failed at the corner cluster
+                                # and the cascade's retries ran
+                                # WITHOUT the user's builder
+                                # settings (now threaded through
+                                # every call above); four
+                                # cluster rounds still failed,
+                                # and NX's own Brep error
+                                # prescribed the remedy --
+                                # "Blend adjacent edges first".
+                                # Rung 1: a second per-edge
+                                # sweep, now that the neighbours
+                                # are blended. Rung 2: vertex
+                                # clusters — the failing spec
+                                # blended in ONE feature with
+                                # the still-live specs sharing
+                                # its edge's endpoint vertices
+                                # (NX: "add all the edges of
+                                # the vertex"). Rung 3: the
+                                # same per-edge retry with
+                                # SegmentBlendFaces (healed
+                                # supports are segmented).
+                                _still = []
+                                for _pr, _e0 in _failed:
+                                    try:
+                                        _done_n += \
+                                            apply_reblends(
+                                                work,
+                                                [_refind_pair(
+                                                    _pr)
+                                                 or _pr],
+                                                manual_settings
+                                                =True)
+                                    except Exception as _e1:
+                                        _still.append(
+                                            [_pr, _e1])
+                                if len(_still) < len(_failed):
+                                    lines.append(
+                                        "自动适应：相邻边先行后"
+                                        "第二轮逐边补回 {0} 条"
+                                        .format(len(_failed)
+                                                - len(
+                                                    _still)))
+                                    adapt_count += 1
+                                _failed = _still
+
+                                def _verts(_e):
+                                    try:
+                                        return [
+                                            (float(_v.X),
+                                             float(_v.Y),
+                                             float(_v.Z))
+                                            for _v in
+                                            _e.GetVertices()]
+                                    except Exception:
+                                        return []
+
+                                def _shares_vertex(_ea,
+                                                   _eb):
+                                    for _va in _verts(_ea):
+                                        for _vb in _verts(
+                                                _eb):
+                                            if math.sqrt(
+                                                    sum(
+                                                        (_va[_i]
+                                                         - _vb[
+                                                             _i])
+                                                        ** 2
+                                                        for _i
+                                                        in range(
+                                                            3))) \
+                                                    < 0.02:
+                                                return True
+                                    return False
+
+                                _still = []
+                                for _pr, _e0 in _failed:
+                                    _clus = [_refind_pair(
+                                        _pr) or _pr]
+                                    for _q in pairs:
+                                        if _q is _pr:
+                                            continue
+                                        _rq = _refind_pair(
+                                            _q)
+                                        if _rq is None:
+                                            continue
+                                        if _shares_vertex(
+                                                _clus[0][0],
+                                                _rq[0]):
+                                            _clus.append(
+                                                _rq)
+                                    # v179 (case C18): NX's
+                                    # own prescription for
+                                    # this failure is "add
+                                    # the adjacent tangent
+                                    # edges or ALL the edges
+                                    # of the vertex" -- the
+                                    # spec-only cluster can
+                                    # be a singleton when the
+                                    # neighbours were already
+                                    # consumed by chains, so
+                                    # augment with the raw
+                                    # current edges at the
+                                    # failing edge's vertices
+                                    # (the chain phase's
+                                    # vertex augmentation,
+                                    # generalised).
+                                    _ct2 = set(
+                                        _q[0].Tag
+                                        for _q in _clus)
+                                    _nraw = 0
+                                    for _bb2 in \
+                                            bodies.values():
+                                        if _bb2 is None \
+                                                or _nraw >= 6:
+                                            continue
+                                        try:
+                                            _fs2 = \
+                                                _bb2.GetFaces()
+                                        except Exception:
+                                            continue
+                                        for _f2 in _fs2:
+                                            if _nraw >= 6:
+                                                break
+                                            try:
+                                                _es2 = \
+                                                    _f2.GetEdges()
+                                            except Exception:
+                                                continue
+                                            for _e2 in _es2:
+                                                if _e2.Tag in \
+                                                        _ct2:
+                                                    continue
+                                                if _shares_vertex(
+                                                        _clus[0][0],
+                                                        _e2):
+                                                    _clus.append(
+                                                        (_e2,
+                                                         _pr[1],
+                                                         _pr[2]))
+                                                    _ct2.add(
+                                                        _e2.Tag)
+                                                    _nraw += 1
+                                                    if _nraw >= 6:
+                                                        break
+                                    if _nraw:
+                                        lines.append(
+                                            "自动适应：顶点簇"
+                                            "补入原始边 {0} 条"
+                                            "（NX 处方：顶点的"
+                                            "所有边）".format(
+                                                _nraw))
+                                    _okc = False
+                                    if len(_clus) > 1:
+                                        try:
+                                            apply_reblends(
+                                                work, _clus,
+                                                manual_settings
+                                                =True)
+                                            _okc = True
+                                        except Exception:
+                                            _okc = False
+                                    if _okc:
+                                        _done_n += 1
+                                        lines.append(
+                                            "自动适应：顶点簇"
+                                            "成组补回圆角 "
+                                            "R{0:.3f}（中心 "
+                                            "{1}）".format(
+                                                _pr[1],
+                                                _pr[2][
+                                                    "center"]
+                                                if _pr[2]
+                                                else "-"))
+                                        adapt_count += 1
+                                    else:
+                                        _still.append(
+                                            [_pr, _e0])
+                                _failed = _still
+                                _still = []
+                                for _pr, _e0 in _failed:
+                                    try:
+                                        _done_n += \
+                                            apply_reblends(
+                                                work,
+                                                [_refind_pair(
+                                                    _pr)
+                                                 or _pr],
+                                                manual_settings
+                                                =True,
+                                                seg_faces=True,
+                                                log=lambda _m:
+                                                lines.append(
+                                                    _m))
+                                    except Exception as _e3:
+                                        _still.append(
+                                            [_pr, _e3])
+                                if len(_still) < len(_failed):
+                                    lines.append(
+                                        "自动适应：分段面倒圆"
+                                        "补回 {0} 条".format(
+                                            len(_failed)
+                                            - len(_still)))
+                                    adapt_count += 1
+                                _failed = _still
+                            for _pr, exc2 in _failed:
+                                _c = _pr[2]["center"] \
+                                    if _pr[2] else None
+                                lines.append(
+                                    "圆角 R{0:.3f} | 逐条"
+                                    "恢复仍失败（{1}）| "
+                                    "中心 ({2})".format(
+                                        _pr[1], exc2,
+                                        ("{0:.2f}, {1:.2f},"
+                                         " {2:.2f}".format(
+                                             _c[0], _c[1],
+                                             _c[2]))
+                                        if _c else "-"))
+                        _restored = _done_n
+                    if _pre_restored:
+                        # v177: fold the tangent pool
+                        # back into the restored count
+                        # and the reporting basis.
+                        if not _tan_full:
+                            _restored = (
+                                (_restored or 0)
+                                + _pre_restored)
+                        pairs = pairs + _pool
+                    if pairs and _restored is not None \
+                            and _restored >= len(pairs):
+                        total_ok += 1
+                        lines.append(
+                            "圆角已恢复：{0} 条边{1}".format(
+                                _restored,
+                                "（经自动适应）"
+                                if _cascaded else ""))
+                    elif pairs and _restored:
+                        total_ok += 1
+                        total_fail += 1
+                        lines.append(
+                            "圆角部分恢复：{0} / {1} 条边"
+                            "（经自动适应，其余见上）".format(
+                                _restored, len(pairs)))
+                    elif pairs:
+                        total_fail += 1
+                        lines.append("圆角恢复失败")
+                    if adapt_count:
+                        lines.append(
+                            "自动适应共触发 {0} 次（详情见清单）"
+                            .format(adapt_count))
+                    if _stub_pairs:
+                        # v143, case C13: resolve the held-
+                        # back corner stubs now that the
+                        # neighbouring rounds are blended.
+                        for _pr in _stub_pairs:
+                            _sp = _pr[2]
+                            _c = _sp["center"] \
+                                if _sp is not None else None
+                            _formed = False
+                            if _c is not None \
+                                    and _sp is not None \
+                                    and _sp.get("sph_ctr") \
+                                    is not None:
+                                # v198 (case C26): for a
+                                # TRUE-SPHERE stub the
+                                # loose scan below is
+                                # void -- it credits the
+                                # corner from ANY same-
+                                # radius face in the
+                                # window, and the rim
+                                # cylinder itself (R
+                                # exact, bbox centre
+                                # ~0.12 away) passes it:
+                                # that is the phantom
+                                # behind three runs of
+                                # "已核实" over
+                                # intersection-closed
+                                # corners. Strict sphere
+                                # test, then (CIRCLE)
+                                # the manual-standard
+                                # patch fit; else the
+                                # stub goes to its
+                                # individual restore
+                                # attempt and fails
+                                # honestly.
+                                _sfs = []
+                                for _bk in bodies:
+                                    _bb = bodies[_bk]
+                                    if _bb is None:
+                                        continue
+                                    try:
+                                        _sfs.extend(list(
+                                            _bb.GetFaces()))
+                                    except Exception:
+                                        continue
+                                for _f in _sfs:
+                                    _sd = sphere_data(
+                                        self.uf, _f)
+                                    if _sd is None:
+                                        continue
+                                    if abs(_sd[1]
+                                           - _pr[1]) \
+                                            > 0.01:
+                                        continue
+                                    _dd = math.sqrt(sum(
+                                        (_sd[0][i]
+                                         - _c[i]) ** 2
+                                        for i in range(
+                                            3)))
+                                    if _dd <= max(
+                                            0.15,
+                                            1.5 * _pr[1]):
+                                        _formed = True
+                                        lines.append(
+                                            "球面验收据："
+                                            "球心 ({0:.3f},"
+                                            " {1:.3f}, "
+                                            "{2:.3f}) R "
+                                            "{3:.3f}（距形"
+                                            "心 {4:.3f}）"
+                                            .format(
+                                                _sd[0][0],
+                                                _sd[0][1],
+                                                _sd[0][2],
+                                                _sd[1],
+                                                _dd))
+                                        break
+                                if not _formed \
+                                        and mode \
+                                        == "CIRCLE":
+                                    for _f in _sfs:
+                                        _fc = face_center(
+                                            self.uf, _f)
+                                        if _fc is None:
+                                            continue
+                                        if math.sqrt(sum(
+                                                (_fc[i]
+                                                 - _c[i])
+                                                ** 2
+                                                for i in
+                                                range(3))) \
+                                                > max(
+                                                    0.15,
+                                                    1.5
+                                                    * _pr[1]):
+                                            continue
+                                        _fit = \
+                                            _bspline_face_fit(
+                                                self.uf,
+                                                _f)
+                                        if _fit[0] \
+                            
