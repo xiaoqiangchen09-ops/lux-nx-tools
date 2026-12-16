@@ -1,0 +1,2497 @@
+# -*- coding: utf-8 -*-
+# lux_spark_gap_dialog.py  (v4 - delete rounds+chamfers, offset, restore)
+# Spark-gap tool with a real NX dialog: the operator picks the
+# faces, chooses the orbiting mode and types the spark-gap value,
+# then the journal shrinks exactly those faces.
+#
+# Requires lux_spark_gap.dlx (built once in Block UI Styler) with
+# these Block IDs:
+#   faceSelect  - Select Object (faces, multiple)
+#   modeEnum    - Enumeration: 0=方形缩放 1=方形分割平移法
+#                 2=圆形摇摆 3=球形摇摆 (v99; the dlx enum
+#                 list must match MODE_NAMES order)
+#   gapDouble   - Double (火花位, mm; initial 0 by design)
+# The journal looks for the dlx in D:\LuxTools first, then next
+# to this journal file.
+#
+# Shrink rules (all confirmed by the user, 2026-11-18):
+# - The spark-gap value IS the single-side shrink. The orbit
+#   amount and the spark gap are the same quantity - never added.
+# - SPHERE: d = GAP on every face (Z too).
+# - CIRCLE: d = GAP * sqrt(nx^2 + ny^2), Z faces 0.
+# - SQUARE: d = GAP * (|nx| + |ny|), Z faces 0. The square orbit
+#   path reaches sqrt(2)x on diagonals, so diagonal faces shrink
+#   more and chamfers keep their C size.
+#
+# Round (fillet) strategy - the hard part of this tool:
+# SQUARE mode and TOP rounds keep their radius at ANY size
+# (CIRCLE side rounds are the exception: they scale with
+# the walls, outer R1 -> R0.95 / inner R1 -> R1.05 at gap
+# 0.05, user rule 2026-11-18).
+# Moving/offsetting faces and letting NX re-trim the blends
+# proved unreliable on real electrodes (corner patches lost
+# tangency, some walls refused to move). So instead:
+#   1. the round faces are DELETED (Delete Face heals the sharp
+#      corners by extending the neighbouring faces);
+#   2. the planar faces are offset on the sharp model, where
+#      plane-plane intersections are robust;
+#   3. the rounds are RE-CREATED as true Edge Blend features
+#      with their original radius on the new sharp edges, so
+#      they are tangent by construction.
+# Top CHAMFERS get the same treatment (user suggestion,
+# 2026-11-18): a narrow planar strip between two planar faces
+# (measured legs nearly equal) is deleted too and re-created
+# as a true Chamfer feature with its original leg size, so
+# the top C size is exact and the chamfer/round corner is
+# built by the features themselves, not by re-trimming.
+# Restore order (user, 2026-11-18): outer-profile rounds
+# first, top chamfers LAST - the same order as modelling
+# the electrode by hand.
+# v18 (2026-11-19, untested in NX): CIRCLE first-test
+# diagnostics - every round/chamfer logs how it was
+# classified (side -> offset vs top -> delete+restore), and
+# after the offset the side rounds' radii are re-measured:
+# |R_after - R_before| must equal the gap. The plane-only
+# check cannot see a round that silently kept its radius.
+# Runs under one undo mark "LUX Spark Gap" (single Ctrl+Z).
+# Run: Tools -> Journal (操作记录) -> Play (播放).
+
+import math
+import os
+
+import NXOpen
+import NXOpen.BlockStyler
+import NXOpen.Features
+
+import NXOpen.UF
+
+MIN_D = 0.0005
+MODE_NAMES = ["SQUARE_NEW", "SQUARE", "CIRCLE", "SPHERE"]
+MODE_CN = {"SQUARE_NEW": "方形缩放",
+           "SQUARE": "方形分割平移法", "CIRCLE": "圆形摇摆",
+           "SPHERE": "球形摇摆"}
+CHAMFER_MAX_W = 2.0  # max strip width for chamfer delete+restore
+
+# UF face type codes (UF_MODL_ask_face_data)
+FT_CYLINDER = 16
+FT_CONE = 17
+FT_SPHERE = 18
+FT_TORUS = 19
+FT_PLANE = 22
+FT_BLEND = 23
+FTYPE_CN = {FT_CYLINDER: "圆柱", FT_CONE: "圆锥",
+            FT_SPHERE: "球面",
+            FT_TORUS: "圆环", FT_BLEND: "混合面",
+            FT_PLANE: "平面"}
+
+
+def find_dlx():
+    cands = [r"D:\LuxTools\lux_spark_gap.dlx"]
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        cands.append(os.path.join(here, "lux_spark_gap.dlx"))
+    except Exception:
+        pass
+    cands.append(os.path.join(os.getcwd(), "lux_spark_gap.dlx"))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def face_normal(uf, face):
+    uv = uf.Modeling.AskFaceUvMinmax(face.Tag)
+    umid = (float(uv[0]) + float(uv[1])) / 2.0
+    vmid = (float(uv[2]) + float(uv[3])) / 2.0
+    res = uf.Modeling.AskFaceProps(face.Tag, [umid, vmid])
+    normal = res[5]
+    n = [float(normal[0]), float(normal[1]), float(normal[2])]
+    length = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    if length > 0.0:
+        n = [c / length for c in n]
+    return n
+
+
+def face_kind_radius(uf, face):
+    """Return (uf_type, radius, axis). radius is the fillet radius
+    for round faces (cylinder/sphere: major radius; torus: minor);
+    axis is the surface axis direction (cylinder/torus)."""
+    try:
+        data = uf.Modeling.AskFaceData(face.Tag)
+    except Exception:
+        return None, None, None
+    ftype = int(data[0])
+    radius = float(data[4])
+    rad_data = float(data[5])
+    if ftype == FT_TORUS:
+        radius = rad_data
+    axis = None
+    try:
+        axis = [float(data[2][0]), float(data[2][1]), float(data[2][2])]
+    except Exception:
+        axis = None
+    return ftype, radius, axis
+
+
+def _eig_sym_3x3(m):
+    """Eigen-decomposition of a symmetric 3x3 matrix by Jacobi
+    rotations. Returns (eigenvalues, eigenvectors) with the
+    eigenvectors as unit vectors in a parallel list."""
+    a = [[float(m[i][j]) for j in range(3)] for i in range(3)]
+    v = [[1.0 if i == j else 0.0 for j in range(3)]
+         for i in range(3)]
+    for _ in range(60):
+        p, q, mx = 0, 1, abs(a[0][1])
+        if abs(a[0][2]) > mx:
+            p, q, mx = 0, 2, abs(a[0][2])
+        if abs(a[1][2]) > mx:
+            p, q, mx = 1, 2, abs(a[1][2])
+        if mx < 1e-14:
+            break
+        theta = 0.5 * math.atan2(2.0 * a[p][q],
+                                 a[q][q] - a[p][p])
+        c, s = math.cos(theta), math.sin(theta)
+        for k in range(3):
+            akp = c * a[k][p] - s * a[k][q]
+            akq = s * a[k][p] + c * a[k][q]
+            a[k][p], a[k][q] = akp, akq
+        for k in range(3):
+            apk = c * a[p][k] - s * a[q][k]
+            aqk = s * a[p][k] + c * a[q][k]
+            a[p][k], a[q][k] = apk, aqk
+        for k in range(3):
+            vkp = c * v[k][p] - s * v[k][q]
+            vkq = s * v[k][p] + c * v[k][q]
+            v[k][p], v[k][q] = vkp, vkq
+    vals = [a[0][0], a[1][1], a[2][2]]
+    vecs = [[v[0][i], v[1][i], v[2][i]] for i in range(3)]
+    return vals, vecs
+
+
+def _cyl_fit_full(uf, face, radius_hint):
+    """C11 (v90): AskFaceData reports no usable axis for a
+    blend face (UF type 23) -- the direction comes back zero --
+    so a vertical side round stored as a blend read as
+    "oblique" and was deleted + restored at its original
+    radius instead of scaling with the walls (CC145-01-06,
+    2026-11-27: 16 rounds, R0.100 x8 + R0.151 x8, came out
+    unchanged). Fit a cylinder to points/normals sampled on
+    the face (AskFaceProps: res[0] = point, res[5] = unit
+    normal, per the official NXOpen UF reference); return
+    (fitted axis (global, unit), fitted radius) when the face
+    really is cylindrical, else None and the caller keeps the
+    old path. A torus patch is rejected by the normal-tilt
+    test (its normals lean along the axis; a cylinder's never
+    do), a spherical patch by the eigenvalue test (its
+    normals span all directions)."""
+    try:
+        uv = uf.Modeling.AskFaceUvMinmax(face.Tag)
+    except Exception:
+        return None
+    umin, umax = float(uv[0]), float(uv[1])
+    vmin, vmax = float(uv[2]), float(uv[3])
+    pts, nrms = [], []
+    n = 7
+    for i in range(n):
+        u = umin + (umax - umin) * (0.04 + 0.92 * i / (n - 1.0))
+        for j in range(n):
+            v = vmin + (vmax - vmin) * (0.04 + 0.92 * j
+                                        / (n - 1.0))
+            try:
+                res = uf.Modeling.AskFaceProps(face.Tag, [u, v])
+            except Exception:
+                continue
+            p = [float(res[0][0]), float(res[0][1]),
+                 float(res[0][2])]
+            nv = [float(res[5][0]), float(res[5][1]),
+                  float(res[5][2])]
+            ln = math.sqrt(sum(c * c for c in nv))
+            if ln < 1e-9:
+                continue
+            pts.append(p)
+            nrms.append([c / ln for c in nv])
+    if len(pts) < 12:
+        return None
+    # The axis is the direction the normals least align with:
+    # smallest eigenvalue of sum(n n^T).
+    m = [[0.0] * 3 for _ in range(3)]
+    for nv in nrms:
+        for a in range(3):
+            for b in range(3):
+                m[a][b] += nv[a] * nv[b]
+    vals, vecs = _eig_sym_3x3(m)
+    k = vals.index(min(vals))
+    trace = sum(vals)
+    if trace <= 0.0 or vals[k] > 0.05 * trace:
+        return None
+    axis = vecs[k]
+    ln = math.sqrt(sum(c * c for c in axis))
+    if ln < 1e-9:
+        return None
+    axis = [c / ln for c in axis]
+    # Cylinder normals stay perpendicular to the axis.
+    if max(abs(sum(nv[t] * axis[t] for t in range(3)))
+           for nv in nrms) > 0.05:
+        return None
+    # Circle fit of the points projected perpendicular to the
+    # axis (algebraic Kasa fit).
+    tmp = [1.0, 0.0, 0.0] if abs(axis[0]) < 0.9 else [0.0, 1.0, 0.0]
+    cr = [axis[1] * tmp[2] - axis[2] * tmp[1],
+          axis[2] * tmp[0] - axis[0] * tmp[2],
+          axis[0] * tmp[1] - axis[1] * tmp[0]]
+    cl = math.sqrt(sum(c * c for c in cr))
+    e1 = [c / cl for c in cr]
+    e2 = [axis[1] * e1[2] - axis[2] * e1[1],
+          axis[2] * e1[0] - axis[0] * e1[2],
+          axis[0] * e1[1] - axis[1] * e1[0]]
+    p0 = pts[0]
+    xy = []
+    for p in pts:
+        d = [p[t] - p0[t] for t in range(3)]
+        xy.append((sum(d[t] * e1[t] for t in range(3)),
+                   sum(d[t] * e2[t] for t in range(3))))
+    cnt = len(xy)
+    sx = sum(q[0] for q in xy)
+    sy = sum(q[1] for q in xy)
+    sxx = sum(q[0] ** 2 for q in xy)
+    syy = sum(q[1] ** 2 for q in xy)
+    sxy = sum(q[0] * q[1] for q in xy)
+    sxz = sum(q[0] * (q[0] ** 2 + q[1] ** 2) for q in xy)
+    syz = sum(q[1] * (q[0] ** 2 + q[1] ** 2) for q in xy)
+    sz = sum(q[0] ** 2 + q[1] ** 2 for q in xy)
+    amat = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, float(cnt)]]
+    bvec = [sxz, syz, sz]
+    aug = [row[:] + [bvec[i]] for i, row in enumerate(amat)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-12:
+            return None
+        aug[col], aug[piv] = aug[piv], aug[col]
+        for r in range(3):
+            if r != col:
+                f = aug[r][col] / aug[col][col]
+                for cc in range(4):
+                    aug[r][cc] -= f * aug[col][cc]
+    sol = [aug[i][3] / aug[i][i] for i in range(3)]
+    cx, cy = sol[0] / 2.0, sol[1] / 2.0
+    r_fit = math.sqrt(max(sol[2] + cx * cx + cy * cy, 0.0))
+    if r_fit <= 0.005:
+        return None
+    cen = [p0[t] + e1[t] * cx + e2[t] * cy for t in range(3)]
+    res_max = 0.0
+    for p in pts:
+        d = [p[t] - cen[t] for t in range(3)]
+        dl = sum(d[t] * axis[t] for t in range(3))
+        d = [d[t] - dl * axis[t] for t in range(3)]
+        res_max = max(res_max,
+                      abs(math.sqrt(sum(c * c for c in d))
+                          - r_fit))
+    if res_max > max(0.008, 0.01 * r_fit):
+        return None
+    if (radius_hint is not None and radius_hint > 0.0
+            and abs(r_fit - radius_hint)
+            > max(0.02, 0.15 * radius_hint)):
+        return None
+    return axis, r_fit
+
+
+def blend_axis_fit(uf, face, radius_hint):
+    """Axis-only view of _cyl_fit_full (the C11 caller)."""
+    _r = _cyl_fit_full(uf, face, radius_hint)
+    return _r[0] if _r is not None else None
+
+
+def _face_area_est(uf, face):
+    """v177 (case C16): approximate face area by UV-grid
+    integration (AskFaceUvMinmax + AskFaceProps points,
+    the sampling pattern of _bspline_face_fit; each grid
+    cell contributes its two triangle areas). Needed
+    because NX's AskBoundingBox boxes the UNTRIMMED
+    surface: on PM241249-B05 solid 2 it reported >= 0.16
+    diagonal for the 0.143-diagonal micro slivers, which
+    silently killed the v174 bbox-based micro rule in
+    the field (v176 run: the slivers were deleted after
+    all). Area is frame-free and exact enough here --
+    the values to separate measure 0.0032 (slivers) vs
+    0.0120 (smallest round the user deletes). Returns
+    None when sampling fails."""
+    try:
+        uv = uf.Modeling.AskFaceUvMinmax(face.Tag)
+    except Exception:
+        return None
+    umin, umax = float(uv[0]), float(uv[1])
+    vmin, vmax = float(uv[2]), float(uv[3])
+    n = 13
+    grid = []
+    for i in range(n):
+        u = umin + (umax - umin) * (0.01 + 0.98 * i / (n - 1.0))
+        row = []
+        for j in range(n):
+            v = vmin + (vmax - vmin) * (0.01 + 0.98 * j
+                                        / (n - 1.0))
+            try:
+                res = uf.Modeling.AskFaceProps(face.Tag, [u, v])
+                row.append([float(res[0][0]), float(res[0][1]),
+                            float(res[0][2])])
+            except Exception:
+                row.append(None)
+        grid.append(row)
+
+    def _tri(a, b, c):
+        if a is None or b is None or c is None:
+            return 0.0
+        ux, uy, uz = (b[t] - a[t] for t in range(3))
+        vx, vy, vz = (c[t] - a[t] for t in range(3))
+        cx = uy * vz - uz * vy
+        cy = uz * vx - ux * vz
+        cz = ux * vy - uy * vx
+        return 0.5 * math.sqrt(cx * cx + cy * cy + cz * cz)
+
+    area = 0.0
+    cells = 0
+    for i in range(n - 1):
+        for j in range(n - 1):
+            a, b = grid[i][j], grid[i + 1][j]
+            c, d = grid[i][j + 1], grid[i + 1][j + 1]
+            if None not in (a, b, c, d):
+                cells += 1
+                area += _tri(a, b, d) + _tri(a, d, c)
+    if cells < (n - 1) * (n - 1) * 0.6:
+        return None
+    return area
+
+
+def _bspline_face_fit(uf, face):
+    """v172 (case C14): geometrically recognize a face whose
+    AskFaceData carries no usable radius -- a B-surface face
+    of an imported (unparameterized) body. The user's
+    PM241249-B05 corner cluster is built entirely from such
+    faces: four of its "unknown" faces are EXACT R0.100
+    cylinders (offline fit residual ~1e-5 mm), and v171's
+    type-based classification filed them all as plain faces,
+    so step 1 never deleted them (user field verdict,
+    2026-12-03: "第一步删除特征就失败了"). Returns one of:
+      ("plane", None, None, unit_normal)
+      ("round", radius, axis_unit_global, None)
+      ("sphere", radius, centre_global, None)
+      (None, None, None, None)
+    Sampling mirrors _cyl_fit_full (AskFaceProps grid:
+    res[0] = point, res[5] = unit normal)."""
+    try:
+        uv = uf.Modeling.AskFaceUvMinmax(face.Tag)
+    except Exception:
+        return (None, None, None, None)
+    umin, umax = float(uv[0]), float(uv[1])
+    vmin, vmax = float(uv[2]), float(uv[3])
+    pts, nrms = [], []
+    n = 7
+    for i in range(n):
+        u = umin + (umax - umin) * (0.04 + 0.92 * i / (n - 1.0))
+        for j in range(n):
+            v = vmin + (vmax - vmin) * (0.04 + 0.92 * j
+                                        / (n - 1.0))
+            try:
+                res = uf.Modeling.AskFaceProps(face.Tag, [u, v])
+            except Exception:
+                continue
+            p = [float(res[0][0]), float(res[0][1]),
+                 float(res[0][2])]
+            nv = [float(res[5][0]), float(res[5][1]),
+                  float(res[5][2])]
+            ln = math.sqrt(sum(c * c for c in nv))
+            if ln < 1e-9:
+                continue
+            pts.append(p)
+            nrms.append([c / ln for c in nv])
+    if len(pts) < 12:
+        return (None, None, None, None)
+    # Plane: all normals parallel AND points coplanar.
+    mn = [sum(nv[t] for nv in nrms) / len(nrms)
+          for t in range(3)]
+    ml = math.sqrt(sum(c * c for c in mn))
+    if ml > 1e-9:
+        mn = [c / ml for c in mn]
+        dev = max(1.0 - abs(sum(nv[t] * mn[t]
+                                for t in range(3)))
+                  for nv in nrms)
+        if dev < 0.001:
+            ds = [sum((p[t] - pts[0][t]) * mn[t]
+                      for t in range(3)) for p in pts]
+            if max(ds) - min(ds) < 0.002:
+                return ("plane", None, None, mn)
+    # Cylinder (the C11 fit, radius included).
+    _cf = _cyl_fit_full(uf, face, None)
+    if _cf is not None:
+        return ("round", _cf[1], _cf[0], None)
+    # Sphere: every normal line passes through the centre.
+    # Least squares on (I - n n^T)(c - p) = 0 over samples.
+    amat = [[0.0] * 3 for _ in range(3)]
+    bvec = [0.0] * 3
+    for p, nv in zip(pts, nrms):
+        for a in range(3):
+            for b in range(3):
+                amat[a][b] += ((1.0 if a == b else 0.0)
+                               - nv[a] * nv[b])
+            bvec[a] += sum(
+                ((1.0 if a == b2 else 0.0) - nv[a] * nv[b2])
+                * p[b2] for b2 in range(3))
+    aug = [row[:] + [bvec[i]] for i, row in enumerate(amat)]
+    _ok = True
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-9:
+            _ok = False
+            break
+        aug[col], aug[piv] = aug[piv], aug[col]
+        for r in range(3):
+            if r != col:
+                f = aug[r][col] / aug[col][col]
+                for cc in range(4):
+                    aug[r][cc] -= f * aug[col][cc]
+    if _ok:
+        cen = [aug[i][3] / aug[i][i] for i in range(3)]
+        rs = [math.sqrt(sum((p[t] - cen[t]) ** 2
+                            for t in range(3))) for p in pts]
+        r_fit = sum(rs) / len(rs)
+        res_max = max(abs(r - r_fit) for r in rs)
+        if (0.01 <= r_fit <= 5.0
+                and res_max <= max(0.004, 0.02 * r_fit)):
+            return ("sphere", r_fit, cen, None)
+    return (None, None, None, None)
+
+
+def is_round_face(ftype, radius, axis):
+    # Every round face keeps its radius, whatever the size:
+    # side rounds and top rounds alike (user rules, 2026-11-18).
+    if radius is None or radius <= 0.0:
+        return False
+    return ftype in (FT_CYLINDER, FT_SPHERE, FT_TORUS, FT_BLEND)
+
+
+def round_convexity(uf, face):
+    """+1 if a cylindrical round is convex (outer corner),
+    -1 if concave (inner fillet), 0 if undecided. Compares
+    the face normal with the radial direction from the
+    cylinder axis to the face."""
+    try:
+        data = uf.Modeling.AskFaceData(face.Tag)
+    except Exception:
+        return 0
+    if int(data[0]) != FT_CYLINDER:
+        return 0
+    try:
+        axis_pt = [float(data[1][0]), float(data[1][1]),
+                   float(data[1][2])]
+        axis_dir = [float(data[2][0]), float(data[2][1]),
+                    float(data[2][2])]
+    except Exception:
+        return 0
+    n = face_normal(uf, face)
+    c = face_center(uf, face)
+    if n is None or c is None:
+        return 0
+    rel = [c[i] - axis_pt[i] for i in range(3)]
+    dl = sum(rel[i] * axis_dir[i] for i in range(3))
+    radial = [rel[i] - dl * axis_dir[i] for i in range(3)]
+    rl = math.sqrt(sum(v * v for v in radial))
+    if rl < 1e-9:
+        return 0
+    dot = sum(n[i] * radial[i] for i in range(3)) / rl
+    if dot > 0.3:
+        return 1
+    if dot < -0.3:
+        return -1
+    return 0
+
+
+def shrink_amount(mode, gap, nx, ny):
+    if mode == "SPHERE":
+        return gap
+    if mode in ("SQUARE", "SQUARE_NEW"):
+        return gap * (abs(nx) + abs(ny))
+    return gap * math.sqrt(nx * nx + ny * ny)
+
+
+def gap_disp(gap):
+    """Spark gap shown as a negative (shrink) value, the
+    engraving convention: 0.05 -> '-0.05' (user,
+    2026-11-19). The input is negative too."""
+    txt = "{0:.3f}".format(abs(float(gap)))
+    txt = txt.rstrip("0").rstrip(".")
+    return "-" + (txt or "0")
+
+
+def meas_disp(v):
+    """Measured single-side gap shown as a size change:
+    a shrink reads negative, e.g. 0.05 -> '-0.050'."""
+    v = -float(v)
+    if abs(v) < 0.0005:
+        v = 0.0
+    return "{0:.3f}".format(v)
+
+
+def face_center(uf, face):
+    try:
+        box = uf.ModlGeneral.AskBoundingBox(face.Tag)
+        return [(float(box[0]) + float(box[3])) / 2.0,
+                (float(box[1]) + float(box[4])) / 2.0,
+                (float(box[2]) + float(box[5])) / 2.0]
+    except Exception:
+        return None
+
+
+def face_box(uf, face):
+    try:
+        box = uf.ModlGeneral.AskBoundingBox(face.Tag)
+        return [float(v) for v in box]
+    except Exception:
+        return None
+
+
+def edge_face_tags(uf, edge):
+    tags = []
+
+    def add(x):
+        if isinstance(x, (list, tuple)):
+            for y in x:
+                add(y)
+        else:
+            try:
+                tags.append(int(x))
+            except Exception:
+                pass
+
+    try:
+        add(uf.Modeling.AskEdgeFaces(edge.Tag))
+    except Exception:
+        pass
+    if not tags:
+        try:
+            tags = [f.Tag for f in edge.GetFaces()]
+        except Exception:
+            pass
+    return tags
+
+
+def adjacent_faces(uf, face, face_by_tag):
+    result = []
+    seen = set()
+    try:
+        edges = face.GetEdges()
+    except Exception:
+        edges = []
+    for edge in edges:
+        for tag in edge_face_tags(uf, edge):
+            if tag in face_by_tag and tag not in seen:
+                seen.add(tag)
+                result.append(face_by_tag[tag])
+    return result
+
+
+def edge_chord(edge):
+    try:
+        verts = edge.GetVertices()
+        if len(verts) == 2:
+            dx = float(verts[0].X) - float(verts[1].X)
+            dy = float(verts[0].Y) - float(verts[1].Y)
+            dz = float(verts[0].Z) - float(verts[1].Z)
+            return math.sqrt(dx * dx + dy * dy + dz * dz)
+    except Exception:
+        pass
+    return 0.0
+
+
+def edge_midpoint(edge):
+    try:
+        verts = edge.GetVertices()
+        pts = [(float(v.X), float(v.Y), float(v.Z)) for v in verts]
+        if pts:
+            n = float(len(pts))
+            return [sum(p[i] for p in pts) / n for i in range(3)]
+    except Exception:
+        pass
+    return None
+
+
+def ranked_neighbours(uf, face, face_by_tag, recs):
+    """Non-round neighbours of a face, ranked by the chord of
+    the longest shared edge (the two tangent/main neighbours of
+    a fillet or chamfer come first). Returns [(tag, chord,
+    edge)]."""
+    longest = {}
+    try:
+        fedges = face.GetEdges()
+    except Exception:
+        fedges = []
+    for edge in fedges:
+        chord = edge_chord(edge)
+        for tag in edge_face_tags(uf, edge):
+            if tag == face.Tag or tag not in face_by_tag:
+                continue
+            arec = recs.get(tag)
+            if arec is not None and arec.get("kind") == "round":
+                continue
+            if tag not in longest or chord > longest[tag][0]:
+                longest[tag] = (chord, edge)
+    # v135, case S11: the v133 centre tie-break is
+    # REVERTED. It changed pair selection on borderline
+    # faces, which changed which faces classify as
+    # chamfers vs offsets -- and with that the delete
+    # list's composition and the Phase 1.5 candidate
+    # set. From v133 on, every run lost ~6 chamfers at
+    # delete on a part where v131 (plain chord order)
+    # deleted all 36 features. Pair selection returns
+    # to the exact v131 behaviour.
+    ranked = sorted(longest.items(), key=lambda kv: -kv[1][0])
+    return [(tag, data[0], data[1]) for tag, data in ranked]
+
+
+def plane_of(uf, face):
+    """(point, unit normal) for a planar face, else None."""
+    try:
+        data = uf.Modeling.AskFaceData(face.Tag)
+    except Exception:
+        return None
+    if int(data[0]) != FT_PLANE:
+        return None
+    pt = [float(data[1][0]), float(data[1][1]), float(data[1][2])]
+    n = [float(data[2][0]), float(data[2][1]), float(data[2][2])]
+    ln = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    if ln < 1e-9:
+        return None
+    return pt, [c / ln for c in n]
+
+
+def cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]]
+
+
+# ---- Local frame (v81; Z rule corrected v82) ----
+# A frame is (U, V, W): three unit vectors giving the
+# electrode's own X, Y, Z directions in global coordinates.
+# Square and circle never shrink along Z, but an electrode
+# may sit tilted or sideways in the part file, so "which
+# way is Z" is determined per run by the user's rule
+# (2026-11-23 13:30): the face picked in the centre block
+# IS the Z-perpendicular face and its normal is Z,
+# unconditionally; the WCS Z+ is only the no-pick
+# fallback. All split / classify / level / measure math
+# runs in the local frame; for an aligned electrode the
+# frame is the identity and behaviour matches the old
+# global-axis code exactly.
+IDENT_FRAME = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+               [0.0, 0.0, 1.0])
+
+
+def v_dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def v_unit(a):
+    ln = math.sqrt(v_dot(a, a))
+    if ln < 1e-12:
+        return None
+    return [c / ln for c in a]
+
+
+def frame_from_z(zdir):
+    """Right-handed frame with W = zdir: U is the global X
+    projected onto the plane perpendicular to W (global Y
+    when W is parallel to global X); V = W x U."""
+    w = v_unit([float(zdir[0]), float(zdir[1]),
+                float(zdir[2])])
+    if w is None:
+        w = [0.0, 0.0, 1.0]
+    ref = [1.0, 0.0, 0.0]
+    d = v_dot(ref, w)
+    u = [ref[i] - d * w[i] for i in range(3)]
+    if math.sqrt(v_dot(u, u)) < 1e-6:
+        ref = [0.0, 1.0, 0.0]
+        d = v_dot(ref, w)
+        u = [ref[i] - d * w[i] for i in range(3)]
+    u = v_unit(u)
+    v = cross(w, u)
+    return (u, v, w)
+
+
+def loc_pt(frame, p):
+    """Local coordinates of a global point (the frame
+    origin is the global origin)."""
+    return [v_dot(p, frame[0]), v_dot(p, frame[1]),
+            v_dot(p, frame[2])]
+
+
+def loc_vec(frame, n):
+    """Local components of a global direction."""
+    return [v_dot(n, frame[0]), v_dot(n, frame[1]),
+            v_dot(n, frame[2])]
+
+
+def glob_vec(frame, a, b, c):
+    """Global vector from local components."""
+    return [a * frame[0][i] + b * frame[1][i]
+            + c * frame[2][i] for i in range(3)]
+
+
+def box_local(frame, box):
+    """A global axis-aligned box re-expressed in the local
+    frame ([umin, vmin, wmin, umax, vmax, wmax]) over its
+    8 corners. Exact for the identity frame."""
+    pts = [loc_pt(frame, (x, y, z))
+           for x in (box[0], box[3])
+           for y in (box[1], box[4])
+           for z in (box[2], box[5])]
+    return [min(p[0] for p in pts), min(p[1] for p in pts),
+            min(p[2] for p in pts), max(p[0] for p in pts),
+            max(p[1] for p in pts), max(p[2] for p in pts)]
+
+
+def _geom_points(uf, obj):
+    """Exact representative points of a face or an edge:
+    edge vertices, edge midpoints and the bounding-box
+    centre (which lies on a planar face)."""
+    pts = []
+    try:
+        edges = obj.GetEdges()
+    except Exception:
+        edges = []
+    if not edges:
+        # obj itself is an edge: use its own vertices and
+        # midpoint.
+        try:
+            for v in obj.GetVertices():
+                pts.append((float(v.X), float(v.Y),
+                            float(v.Z)))
+        except Exception:
+            pass
+        m = edge_midpoint(obj)
+        if m is not None:
+            pts.append((float(m[0]), float(m[1]),
+                        float(m[2])))
+    for e in edges or []:
+        try:
+            for v in e.GetVertices():
+                pts.append((float(v.X), float(v.Y),
+                            float(v.Z)))
+        except Exception:
+            pass
+        m = edge_midpoint(e)
+        if m is not None:
+            pts.append((float(m[0]), float(m[1]),
+                        float(m[2])))
+    c = face_center(uf, obj)
+    if c is not None:
+        pts.append((float(c[0]), float(c[1]), float(c[2])))
+    return pts
+
+
+def obj_box_local(uf, obj, frame):
+    """A face's or edge's extents in the local frame, from
+    its exact geometry points (NOT from projecting the
+    global bounding box, whose corners overshoot badly on
+    tilted parts). Identical to face_box for the identity
+    frame."""
+    pts = _geom_points(uf, obj)
+    if not pts:
+        fb = face_box(uf, obj)
+        if fb is None:
+            return None
+        return box_local(frame, fb)
+    lp = [loc_pt(frame, p) for p in pts]
+    return [min(p[0] for p in lp), min(p[1] for p in lp),
+            min(p[2] for p in lp), max(p[0] for p in lp),
+            max(p[1] for p in lp), max(p[2] for p in lp)]
+
+
+def body_box_local(uf, body, frame):
+    """The body's extents in the local frame: the union of
+    its faces' local boxes. Identical to body_box for the
+    identity frame."""
+    try:
+        faces = body.GetFaces()
+    except Exception:
+        faces = []
+    boxes = []
+    for f in faces:
+        b = obj_box_local(uf, f, frame)
+        if b is not None:
+            boxes.append(b)
+    if not boxes:
+        return box_local(frame, body_box(uf, body))
+    return [min(b[0] for b in boxes),
+            min(b[1] for b in boxes),
+            min(b[2] for b in boxes),
+            max(b[3] for b in boxes),
+            max(b[4] for b in boxes),
+            max(b[5] for b in boxes)]
+
+
+def body_ext_local(uf, body, frame):
+    """The body's extents in the local frame from the kernel
+    bounding box (AskBoundingBox on the whole body): exact
+    for cylinders and planes and independent of face seams.
+    Sampled geometry points (body_box_local) are NOT safe for
+    measuring round parts: a cylindrical face's sampled
+    extremes depend on where its seam sits, and the seam can
+    move when the face is rebuilt by an offset -- that is
+    what made v91 report X -0.628 on CC145-01-06 (C11)."""
+    try:
+        return box_local(frame, body_box(uf, body))
+    except Exception:
+        return None
+
+
+def axis_planes_ext(uf, bodies, frame):
+    """Per-axis extents from PLANAR faces only: for each local
+    axis, the min/max position along that axis among the
+    planes whose normal is parallel to it. Plane positions
+    are exact -- no bounding-box looseness, no seam
+    dependence -- so an axis bounded by planes (Z on almost
+    every electrode: top face / bottom face) is measured from
+    the planes themselves. Returns three (min, max) tuples,
+    None for an axis with no parallel plane. v93 (C11): the
+    kernel body box proved loose in Z once curved faces were
+    rebuilt (v92 read Z -0.026 on CC145-01-06; STEP truth
+    -0.004 total), so planes win per axis where they exist."""
+    ext = [[None, None], [None, None], [None, None]]
+    for body in bodies:
+        if body is None:
+            continue
+        try:
+            faces = body.GetFaces()
+        except Exception:
+            continue
+        for f in faces:
+            try:
+                data = uf.Modeling.AskFaceData(f.Tag)
+                if int(data[0]) != FT_PLANE:
+                    continue
+                pt = [float(data[1][0]), float(data[1][1]),
+                      float(data[1][2])]
+                n = face_normal(uf, f)
+            except Exception:
+                continue
+            if n is None:
+                continue
+            nl = loc_vec(frame, n)
+            pl = loc_pt(frame, pt)
+            for a in range(3):
+                if abs(nl[a]) > 0.999:
+                    c = pl[a]
+                    if ext[a][0] is None or c < ext[a][0]:
+                        ext[a][0] = c
+                    if ext[a][1] is None or c > ext[a][1]:
+                        ext[a][1] = c
+    return [(e[0], e[1]) if e[0] is not None else None
+            for e in ext]
+
+
+def chamfer_spec(uf, face, face_by_tag, recs):
+    """If `face` is a narrow symmetric chamfer strip between two
+    planar faces, return {"pair": (tagA, tagB), "leg": leg,
+    "center": pt}; else None. The legs are the distances from
+    the chamfer's two long edges to the sharp corner line of
+    the two neighbour planes."""
+    ranked = ranked_neighbours(uf, face, face_by_tag, recs)
+    if len(ranked) < 2:
+        return None
+    (tag_a, _ca, edge_a), (tag_b, _cb, edge_b) = ranked[0], ranked[1]
+    pa = plane_of(uf, face_by_tag[tag_a])
+    pb = plane_of(uf, face_by_tag[tag_b])
+    if pa is None or pb is None:
+        return None
+    mid_a = edge_midpoint(edge_a)
+    mid_b = edge_midpoint(edge_b)
+    if mid_a is None or mid_b is None:
+        return None
+    width = math.sqrt(sum((mid_a[i] - mid_b[i]) ** 2
+                          for i in range(3)))
+    if width <= 0.0 or width > CHAMFER_MAX_W:
+        return None
+    (p_a, n_a), (p_b, n_b) = pa, pb
+    d = cross(n_a, n_b)
+    dd = sum(c * c for c in d)
+    if dd < 1e-12:
+        return None
+    if dd < 0.0625:
+        # v140, case S14: the pair planes are nearly
+        # parallel or anti-parallel (sin of the angle
+        # between their normals < 0.25), so their
+        # intersection line lies far away and the "legs"
+        # blow up symmetrically -- a big ordinary face
+        # caught between two opposed walls reads as a
+        # phantom giant chamfer (PM261073-M05-NEW-04:
+        # the east foot's BOTTOM face, between its two
+        # side walls at 174 deg, read as C3.820). A true
+        # chamfer's pair meets at a real corner; across
+        # the regression parts the smallest true dd is
+        # 0.72, the phantom's is 0.0099.
+        return None
+    da = sum(n_a[i] * p_a[i] for i in range(3))
+    db = sum(n_b[i] * p_b[i] for i in range(3))
+    nb_x_d = cross(n_b, d)
+    d_x_na = cross(d, n_a)
+    l0 = [(da * nb_x_d[i] + db * d_x_na[i]) / dd for i in range(3)]
+    dl = math.sqrt(dd)
+    # v113, case S10: a true chamfer face CONTAINS the
+    # pair planes' edge direction, so its own normal is
+    # perpendicular to that direction. A corner patch
+    # where chamfers meet can fake symmetric legs at
+    # its centre (NEW-03 facet 63: |n.dir| = 0.5) and
+    # was misread as a C0.030 chamfer; restoring it
+    # invented a full-height corner chamfer that never
+    # existed. Reject such faces here -- they fall to
+    # the offset path and, when they touch >= 2
+    # chamfers, to the ring-patch judgement (Phase
+    # 1.45), which regenerates them with the ring.
+    n_face = face_normal(uf, face)
+    if n_face is not None:
+        if abs(sum(n_face[i] * d[i]
+                   for i in range(3))) / dl > 0.15:
+            return None
+
+    def leg(mid):
+        v = [mid[i] - l0[i] for i in range(3)]
+        along = sum(v[i] * d[i] for i in range(3)) / dl
+        perp = [v[i] - along * d[i] / dl for i in range(3)]
+        return math.sqrt(sum(c * c for c in perp))
+
+    leg_a = leg(mid_a)
+    leg_b = leg(mid_b)
+    if leg_a <= 0.0 or leg_b <= 0.0:
+        return None
+    if abs(leg_a - leg_b) > max(0.02, 0.05 * leg_a):
+        return None  # asymmetric: leave it to the offset path
+    return {"pair": (min(tag_a, tag_b), max(tag_a, tag_b)),
+            "leg": (leg_a + leg_b) / 2.0,
+            "center": face_center(uf, face)}
+
+
+
+# ---- Condition library (v76; user, 2026-11-20): the
+# tuning constants of the claim / auto-adaptation
+# strategies live in lux_spark_gap_conditions.json
+# (searched in D:\\LuxTools, next to this file, then
+# the cwd), so a strategy can be re-tuned by updating
+# the condition file alone -- no code change. Missing
+# file or keys fall back to the built-in defaults.
+COND = {
+    "patch_diag_factor": 3.5,
+    "patch_diag_min": 0.35,
+    "level_split_gap": 0.25,
+    "patch_end_factor": 2.2,
+    "patch_end_min": 0.35,
+    "v56_win_factor": 0.75,
+    "v56_win_min": 0.3,
+    "v56_len_factor": 2.5,
+    "v56_len_min": 0.3,
+    "adapt_l1": 1.6,
+    "adapt_l2": 2.6,
+    "adapt_pair_win": 1.5,
+    "show_listing": 0,
+}
+
+
+def _load_conditions():
+    import json
+    for _cand in (
+            r"D:\LuxTools\lux_spark_gap_conditions.json",
+            os.path.join(os.path.dirname(
+                os.path.abspath(__file__)),
+                "lux_spark_gap_conditions.json"),
+            os.path.join(os.getcwd(),
+                         "lux_spark_gap_conditions.json")):
+        try:
+            with open(_cand, "r",
+                      encoding="utf-8") as _f:
+                _data = json.load(_f)
+            for _k in COND:
+                if _k in _data:
+                    COND[_k] = float(_data[_k])
+            return _cand
+        except Exception:
+            continue
+    return None
+
+def _feat_errors(feat):
+    """Error messages a feature carries; [] when healthy
+    or unreadable."""
+    try:
+        _gm = feat.GetFeatureErrorMessages
+        _msgs = _gm() if callable(_gm) else _gm
+        return [str(_x) for _x in _msgs] if _msgs else []
+    except Exception:
+        return []
+
+
+def _delete_features(feats, lines=None, stage=""):
+    """Delete features via the UpdateManager delete
+    list, ONE by one, last-created first, VERIFYING
+    each deletion by re-enumeration (v167: the v166
+    batch version logged a success it never verified
+    -- the same nine broken blends were still present
+    at the next sweep, because a batch DoUpdate rolls
+    the deletions back when the remaining broken
+    features fail that update). Returns the number of
+    features verified gone."""
+    _gone = 0
+    try:
+        _sess = NXOpen.Session.GetSession()
+        _work = _sess.Parts.Work
+    except Exception:
+        return 0
+    for _f in reversed(list(feats)):
+        # v173 (case C14d): last-resort guard -- a Brep
+        # (body-owning) feature is never deleted here,
+        # whatever the caller collected.
+        if type(_f).__name__ == "Brep":
+            if lines is not None:
+                lines.append(
+                    "错误特征删除已跳过[{0}]：Brep 基础"
+                    "特征不删除".format(stage))
+            continue
+        _tag = None
+        try:
+            _tag = _f.Tag
+        except Exception:
+            pass
+        _na = None
+        _ne = None
+        try:
+            _m = _sess.SetUndoMark(
+                NXOpen.Session.MarkVisibility.Invisible,
+                "LUX delete feature")
+            try:
+                _na = _sess.UpdateManager.AddToDeleteList(
+                    [_f])
+                _ne = _sess.UpdateManager.DoUpdate(_m)
+            finally:
+                try:
+                    _sess.DeleteUndoMark(_m)
+                except Exception:
+                    pass
+            _still = False
+            if _tag is not None and _work is not None:
+                for _g in _work.Features:
+                    try:
+                        if _g.Tag == _tag:
+                            _still = True
+                            break
+                    except Exception:
+                        pass
+            if _still:
+                if lines is not None:
+                    lines.append(
+                        "错误特征删除未生效[{0}]：tag {1}"
+                        "（AddToDeleteList 返回 {2}，"
+                        "DoUpdate 返回 {3}）".format(
+                            stage, _tag, _na, _ne))
+            else:
+                _gone += 1
+        except Exception as _exc:
+            if lines is not None:
+                lines.append(
+                    "错误特征删除异常[{0}]：{1}".format(
+                        stage, _exc))
+    return _gone
+
+
+def _sweep_stray_bodies(session, work, keep_tags, lines):
+    """v182 (user field report 2026-12-04: a cross-shaped
+    auxiliary body was left in the part after a circle
+    run -- "右边图档，出现这种辅助体", confirmed it was
+    not in the file before the run): delete every SOLID
+    body that appeared during the run and is not a run
+    result. keep_tags = the pre-run body snapshot plus
+    the flows' result bodies. Conservative by design:
+    no snapshot -> no sweep; only solid bodies; every
+    deletion verified by a tag rescan and logged either
+    way. Uses the same AddToDeleteList pattern as the
+    error-feature sweep."""
+    if keep_tags is None:
+        if lines is not None:
+            lines.append("收尾清理：无运行前实体清单，"
+                         "跳过辅助体清理")
+        return 0
+    try:
+        _cur = list(work.Bodies)
+    except Exception:
+        return 0
+    _gone = 0
+    for _b in _cur:
+        try:
+            _tag = _b.Tag
+        except Exception:
+            continue
+        if _tag in keep_tags:
+            continue
+        try:
+            if not _b.IsSolidBody:
+                continue
+        except Exception:
+            continue
+        _nf = -1
+        try:
+            _nf = len(_b.GetFaces())
+        except Exception:
+            pass
+        try:
+            _m = session.SetUndoMark(
+                NXOpen.Session.MarkVisibility.Invisible,
+                "LUX stray body sweep")
+            try:
+                session.UpdateManager.AddToDeleteList([_b])
+                session.UpdateManager.DoUpdate(_m)
+            finally:
+                try:
+                    session.DeleteUndoMark(_m)
+                except Exception:
+                    pass
+            _still = False
+            for _g in work.Bodies:
+                try:
+                    if _g.Tag == _tag:
+                        _still = True
+                        break
+                except Exception:
+                    pass
+            if _still:
+                if lines is not None:
+                    lines.append(
+                        "收尾清理：辅助体 tag {0} 删除未"
+                        "生效，请手动删除".format(_tag))
+            else:
+                _gone += 1
+                if lines is not None:
+                    lines.append(
+                        "收尾清理：已删除运行中产生的辅助"
+                        "体（tag {0}，{1} 个面）".format(
+                            _tag, _nf))
+        except Exception as _exc:
+            if lines is not None:
+                lines.append(
+                    "收尾清理：辅助体 tag {0} 删除异常："
+                    "{1}".format(_tag, _exc))
+    return _gone
+
+
+def _commit_feature_checked(builder, work):
+    """Commit a blend/chamfer builder HONESTLY (v166;
+    rollback form v167). The old pattern --
+    CommitFeature() with a Commit() fallback -- forced
+    features that could not apply into the tree in an
+    error state; those broken features then blocked
+    every later whole-tree operation, Remove Parameters
+    included (field-proven v165/v166). Worse, a blend
+    can PASS CommitFeature with no error messages and
+    only fail its first UPDATE, so creation-time checks
+    miss it (v166: nine such blends). Now: set a mark,
+    commit, force that first update, read the feature's
+    error messages, and roll the whole attempt back
+    out if it carries any -- the caller then cascades
+    to its next construction, as it always did on a
+    raised failure."""
+    _sess = NXOpen.Session.GetSession()
+    _m = _sess.SetUndoMark(
+        NXOpen.Session.MarkVisibility.Invisible,
+        "LUX checked commit")
+    try:
+        feat = builder.CommitFeature()
+        try:
+            _sess.UpdateManager.DoUpdate(_m)
+        except Exception:
+            pass
+        _errs = _feat_errors(feat)
+        if _errs:
+            raise RuntimeError(
+                "特征带错误信息：{0}".format(
+                    "；".join(_errs)))
+        return feat
+    except Exception:
+        try:
+            _sess.UndoToMark(_m, None)
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            _sess.DeleteUndoMark(_m)
+        except Exception:
+            pass
+
+
+def sweep_errored_features(session, work, lines, stage):
+    """Force a full update, then delete every feature
+    carrying error messages and log their names (v166;
+    the v165 finish self-check as an active cleanup).
+    A feature in an error state never applied its
+    geometry, so deleting it matches the run's own
+    failure counts."""
+    try:
+        if session is None:
+            session = NXOpen.Session.GetSession()
+        try:
+            session.UpdateManager.ClearErrorList()
+        except Exception:
+            pass
+        _m = session.SetUndoMark(
+            NXOpen.Session.MarkVisibility.Invisible,
+            "LUX error sweep")
+        try:
+            session.UpdateManager.DoUpdate(_m)
+        finally:
+            try:
+                session.DeleteUndoMark(_m)
+            except Exception:
+                pass
+        _bad = []
+        for _f in work.Features:
+            _errs = _feat_errors(_f)
+            if _errs:
+                _bad.append((_f, _errs))
+        if _bad:
+            # v173 (case C14d): NEVER delete a body-owning
+            # or base feature. The v172 field run's failed
+            # blends left their error messages on the
+            # target body's own Brep feature, and this
+            # sweep deleted it -- the solid vanished from
+            # the part (user: "实体消失了"). Only the
+            # feature types this program itself creates
+            # in the delete / offset / restore phases may
+            # be swept; an errored base feature is logged
+            # with its messages and left in place (the
+            # run's failure counts already carry it).
+            _sweepable = []
+            for _f, _errs in _bad[:15]:
+                try:
+                    _nm = _f.Name
+                except Exception:
+                    _nm = "?"
+                _tn = type(_f).__name__
+                if _tn in ("EdgeBlend", "Chamfer",
+                           "OffsetFace", "DeleteFace"):
+                    _sweepable.append((_f, _errs))
+                    lines.append(
+                        "错误特征清理[{0}]：{1}「{2}」{3}"
+                        .format(stage, _tn, _nm,
+                                "；".join(_errs)))
+                else:
+                    lines.append(
+                        "错误特征[{0}]：{1}「{2}」{3} —— "
+                        "基础/实体特征，不删除（保留实体，"
+                        "请人工检查）".format(
+                            stage, _tn, _nm,
+                            "；".join(_errs)))
+            if _sweepable:
+                _gone = _delete_features(
+                    [_f for _f, _e in _sweepable],
+                    lines, stage)
+                lines.append(
+                    "错误特征清理[{0}]：已删除 {1}/{2} 个"
+                    "（逐个核实）".format(
+                        stage, _gone, len(_sweepable)))
+    except Exception:
+        pass
+
+
+# v185: count silent ChamferBuilder.Method assignment
+# fallbacks (the parameter study flagged three bare
+# try/except sites); the run finishes drain this into
+# the run's lines so a fallback is never invisible.
+_CHAMFER_METHOD_FALLBACKS = [0]
+
+
+def apply_chamfers(work, edges, leg):
+    builder = work.Features.CreateChamferBuilder(
+        NXOpen.Features.Chamfer.Null)
+    try:
+        builder.Option = (NXOpen.Features.ChamferBuilder
+                          .ChamferOption.SymmetricOffsets)
+        try:
+            builder.Method = (NXOpen.Features.ChamferBuilder
+                              .OffsetMethod.EdgesAlongFaces)
+        except Exception:
+            _CHAMFER_METHOD_FALLBACKS[0] += 1
+        try:
+            builder.FirstOffset = "{0:.10g}".format(leg)
+        except Exception:
+            builder.FirstOffsetExp.Value = leg
+        sc = work.ScCollectors.CreateCollector()
+        # Single-curve (dumb) rule only -- no tangent or
+        # connected chaining (user, 2026-11-19).
+        rule = work.ScRuleFactory.CreateRuleEdgeDumb(edges)
+        sc.ReplaceRules([rule], False)
+        builder.SmartCollector = sc
+        _commit_feature_checked(builder, work)
+        return len(edges)
+    finally:
+        builder.Destroy()
+
+
+def apply_chamfers_ex(work, edges, leg, variant):
+    """Chamfer with an alternative construction (v96,
+    case C12 last-resort rungs). "trim": FacesAndTrim
+    offset method -- the two faces are offset and
+    trimmed to form the chamfer, which behaves
+    differently at the ends from EdgesAlongFaces.
+    "tol": standard method with the builder tolerance
+    loosened to 0.02, absorbing small end mismatches
+    left by the independent face offsets. "two":
+    TwoOffsets with both legs equal -- the same
+    symmetric C through a different solver path. Same
+    C size in all variants. Raises if the variant is
+    unavailable or the build fails."""
+    builder = work.Features.CreateChamferBuilder(
+        NXOpen.Features.Chamfer.Null)
+    try:
+        if variant == "two":
+            # TwoOffsets with both legs equal: the same
+            # symmetric C through a different solver path.
+            builder.Option = (NXOpen.Features.ChamferBuilder
+                              .ChamferOption.TwoOffsets)
+        else:
+            builder.Option = (NXOpen.Features.ChamferBuilder
+                              .ChamferOption.SymmetricOffsets)
+        if variant == "trim":
+            builder.Method = (NXOpen.Features.ChamferBuilder
+                              .OffsetMethod.FacesAndTrim)
+        else:
+            try:
+                builder.Method = (
+                    NXOpen.Features.ChamferBuilder
+                    .OffsetMethod.EdgesAlongFaces)
+            except Exception:
+                _CHAMFER_METHOD_FALLBACKS[0] += 1
+            if variant == "tol":
+                builder.Tolerance = 0.02
+        try:
+            builder.FirstOffset = "{0:.10g}".format(leg)
+        except Exception:
+            builder.FirstOffsetExp.Value = leg
+        if variant == "two":
+            try:
+                builder.SecondOffset = "{0:.10g}".format(leg)
+            except Exception:
+                builder.SecondOffsetExp.Value = leg
+        sc = work.ScCollectors.CreateCollector()
+        if variant == "tangent":
+            # v205 (case-library manual top-curve
+            # procedure; user 2026-12-09): tangent
+            # propagation from the grouped edges, as
+            # in his manual loop selection -- NX's
+            # own error says the adjoining edge must
+            # also be chamfered, and the tangent rule
+            # is what pulls those adjoining edges in.
+            # Manual journal 2026-12-10: one
+            # CreateRuleEdgeTangent per seed edge,
+            # all rules in one collector.
+            _rules = [
+                work.ScRuleFactory.CreateRuleEdgeTangent(
+                    _e, None, True, 0.5, True, False)
+                for _e in edges]
+            sc.ReplaceRules(_rules, False)
+        else:
+            rule = work.ScRuleFactory.CreateRuleEdgeDumb(
+                edges)
+            sc.ReplaceRules([rule], False)
+        builder.SmartCollector = sc
+        _commit_feature_checked(builder, work)
+        return len(edges)
+    finally:
+        builder.Destroy()
+
+
+def _line_point_near(pa, pb, near):
+    """Point on the intersection line of planes pa and pb
+    (each a (point, unit normal) pair) closest to `near`;
+    None when the planes are (near-)parallel. (v102)"""
+    (p_a, n_a), (p_b, n_b) = pa, pb
+    d = cross(n_a, n_b)
+    dl = math.sqrt(sum(c * c for c in d))
+    if dl < 1e-9:
+        return None
+    dh = [c / dl for c in d]
+    da = sum(n_a[i] * p_a[i] for i in range(3))
+    db = sum(n_b[i] * p_b[i] for i in range(3))
+    dn = sum(dh[i] * near[i] for i in range(3))
+
+    def det3(r1, r2, r3):
+        return (r1[0] * (r2[1] * r3[2] - r2[2] * r3[1])
+                - r1[1] * (r2[0] * r3[2] - r2[2] * r3[0])
+                + r1[2] * (r2[0] * r3[1] - r2[1] * r3[0]))
+
+    rows = [n_a, n_b, dh]
+    rhs = [da, db, dn]
+    det = det3(rows[0], rows[1], rows[2])
+    if abs(det) < 1e-12:
+        return None
+    out = []
+    for col in range(3):
+        m = [[rows[r][c] if c != col else rhs[r]
+              for c in range(3)] for r in range(3)]
+        out.append(det3(m[0], m[1], m[2]) / det)
+    return out
+
+
+def _pt_line_dist(pt, line_pt, line_dir_unit):
+    """Distance from a point to a line (point + unit
+    direction). When the point and the line lie in one
+    plane this is the in-plane distance. (v102)"""
+    v = [pt[i] - line_pt[i] for i in range(3)]
+    along = sum(v[i] * line_dir_unit[i] for i in range(3))
+    perp = [v[i] - along * line_dir_unit[i] for i in range(3)]
+    return math.sqrt(sum(c * c for c in perp))
+
+
+def apply_chamfer_two(work, edge, leg_first, leg_second):
+    """TwoOffsets chamfer on ONE edge with distinct
+    legs (v102, case S8: serial chamfer chains). Which
+    of the edge's two faces FirstOffset is measured on
+    is not documented -- the caller verifies the
+    created face geometrically and retries with the
+    legs swapped when it does not match."""
+    builder = work.Features.CreateChamferBuilder(
+        NXOpen.Features.Chamfer.Null)
+    try:
+        builder.Option = (NXOpen.Features.ChamferBuilder
+                          .ChamferOption.TwoOffsets)
+        try:
+            builder.Method = (NXOpen.Features.ChamferBuilder
+                              .OffsetMethod.EdgesAlongFaces)
+        except Exception:
+            _CHAMFER_METHOD_FALLBACKS[0] += 1
+        try:
+            builder.FirstOffset = "{0:.10g}".format(leg_first)
+        except Exception:
+            builder.FirstOffsetExp.Value = leg_first
+        try:
+            builder.SecondOffset = "{0:.10g}".format(leg_second)
+        except Exception:
+            builder.SecondOffsetExp.Value = leg_second
+        sc = work.ScCollectors.CreateCollector()
+        rule = work.ScRuleFactory.CreateRuleEdgeDumb([edge])
+        sc.ReplaceRules([rule], False)
+        builder.SmartCollector = sc
+        _commit_feature_checked(builder, work)
+        return 1
+    finally:
+        builder.Destroy()
+
+
+def offset_group(work, faces, d):
+    builder = work.Features.CreateOffsetFaceBuilder(
+        NXOpen.Features.OffsetFace.Null)
+    try:
+        sc = builder.FaceCollector
+        rule = None
+        try:
+            rule = work.ScRuleFactory.CreateRuleBaseFaceDumb(faces)
+        except Exception:
+            rule = work.ScRuleFactory.CreateRuleFaceDumb(faces)
+        sc.ReplaceRules([rule], False)
+        builder.Distance.Value = -d
+        # v179 (parameter study): checked commit instead
+        # of the bare Commit() -- an offset feature that
+        # commits in an error state must fail HERE, where
+        # offset_with_fallback can split the group, not
+        # downstream (study/offset_chamfer_params.md).
+        return _commit_feature_checked(builder, work)
+    finally:
+        builder.Destroy()
+
+
+def offset_with_fallback(work, faces, d, lines):
+    """Offset faces sharing one d in a single feature. On failure
+    split the group in half and retry, down to single faces.
+    Returns (ok_count, fail_count)."""
+    try:
+        offset_group(work, faces, d)
+        lines.append("偏置 {0:.3f} mm | {1} 个面 | 成功"
+                     .format(d, len(faces)))
+        return len(faces), 0
+    except Exception as exc:
+        if len(faces) <= 1:
+            lines.append("偏置 {0:.3f} mm | 1 个面 | 失败"
+                         "（{1}）".format(d, exc))
+            return 0, 1
+        mid = len(faces) // 2
+        ok1, f1 = offset_with_fallback(work, faces[:mid], d, lines)
+        ok2, f2 = offset_with_fallback(work, faces[mid:], d, lines)
+        return ok1 + ok2, f1 + f2
+
+
+def _display_off(uf):
+    """v181 (user, 2026-12-04: "不要让他出现步骤的
+    显示，我只要最终的图档呈现"): freeze the graphics
+    display for the whole run -- UF_DISP_set_display,
+    the Siemens-documented way to run a long series of
+    operations without step-by-step screen updates.
+    Returns True when the display was frozen. Any
+    failure leaves the display as it was and the run
+    proceeds (the user then simply sees the steps, so
+    the fallback is self-evident on screen)."""
+    try:
+        try:
+            code = NXOpen.UF.UFConstants.\
+                UF_DISP_SUPPRESS_DISPLAY
+        except Exception:
+            code = 0
+        uf.Disp.SetDisplay(code)
+        return True
+    except Exception:
+        return False
+
+
+def _display_on(uf):
+    """v181: restore the graphics display and regenerate
+    it once, so only the final model is presented. Must
+    run on EVERY exit path of a run that froze the
+    display -- a display left frozen needs an NX restart
+    (Siemens community warning), so every caller wraps
+    this in its own try/except and run_once's exception
+    handler calls it too."""
+    try:
+        try:
+            code = NXOpen.UF.UFConstants.\
+                UF_DISP_UNSUPPRESS_DISPLAY
+        except Exception:
+            code = 1
+        uf.Disp.SetDisplay(code)
+    except Exception:
+        pass
+    try:
+        uf.Disp.RegenerateDisplay()
+    except Exception:
+        pass
+
+
+def _optimize_front_pass(work, uf, body, frame, lines):
+    """v180 (strategy review, 2026-12-04): Optimize Face
+    front pass. The user uses Optimize Face himself
+    (confirmed 2026-12-04); the study
+    (study/synchronous_modeling.md §3.7) confirms what
+    it does: converts B-spline faces back to analytic
+    faces and merges split cylinders/cones. Running it
+    BEFORE classification lets the classification read
+    true types/radii/axes from AskFaceData instead of
+    fitting B-surfaces -- the fit/read noise behind
+    the R0.101 reads and the whole type-20 recognition
+    burden. OptimizeFaceBuilder is NOT a feature
+    builder (no rollback handle of its own), so the
+    pass is wrapped in an undo mark and verified:
+    local extents drift < 0.01 on every axis and the
+    face count stays within [0.6x, 1.25x] (split-face
+    merges legitimately reduce it); anything else
+    rolls back to the untouched body and the run
+    continues, with the outcome logged either way.
+    Report is pinned OFF (its dialog default pops a
+    report box); the distance tolerance is pinned to
+    the journal's 0.01."""
+    try:
+        _faces0 = list(body.GetFaces())
+        _ext0 = body_ext_local(uf, body, frame)
+    except Exception:
+        return
+    _n0 = len(_faces0)
+    _sess = NXOpen.Session.GetSession()
+    _m = _sess.SetUndoMark(
+        NXOpen.Session.MarkVisibility.Invisible,
+        "LUX optimize front pass")
+    _ok = False
+    _why = ""
+    _tol_note = ""
+    _step = "建构建器"
+    try:
+        _b = work.Features.CreateOptimizeFaceBuilder()
+        try:
+            try:
+                _b.Report = False
+            except Exception:
+                pass
+            # v196 (study optimize_face_deep.md):
+            # CleanBody defaults to True and was
+            # never pinned -- an unrecorded body
+            # clean ran before every pass. Pin it
+            # (True = the behaviour the field runs
+            # already had) so the setting is explicit.
+            try:
+                _b.CleanBody = True
+            except Exception:
+                pass
+            # v183: the Siemens community journal for
+            # this builder assigns DistanceTolerance as
+            # a PLAIN number and passes rule options to
+            # CreateRuleFaceDumb. v180-v182 set it via
+            # .Value/.RightHandSide only and passed no
+            # options -- the field run's commit failed
+            # with "无效的体" (v182 log). Follow the
+            # journal form first, fall back stepwise,
+            # and trace which form took.
+            _step = "锁定距离公差"
+            _tol_how = None
+            try:
+                _b.DistanceTolerance = 0.01
+                _tol_how = "直接赋值"
+            except Exception:
+                try:
+                    _b.DistanceTolerance.Value = 0.01
+                    _tol_how = "Value"
+                except Exception:
+                    try:
+                        _b.DistanceTolerance \
+                            .RightHandSide = "0.01"
+                        _tol_how = "RightHandSide"
+                    except Exception:
+                        _tol_note = "，距离公差未锁定"
+            if _tol_how:
+                _tol_note = "，公差经{0}锁定".format(
+                    _tol_how)
+            _step = "建面规则"
+            try:
+                _opts = work.ScRuleFactory \
+                    .CreateRuleOptions()
+            except Exception:
+                _opts = None
+            _rule = None
+            if _opts is not None:
+                try:
+                    _rule = work.ScRuleFactory \
+                        .CreateRuleFaceDumb(
+                            _faces0, _opts)
+                except Exception:
+                    _rule = None
+            if _rule is None:
+                _rule = work.ScRuleFactory \
+                    .CreateRuleFaceDumb(_faces0)
+            _step = "装入收集器"
+            _sc = _b.FacesToOptimize
+            _sc.ReplaceRules([_rule], False)
+            _step = "提交"
+            _b.Commit()
+            _ok = True
+        finally:
+            try:
+                _b.Destroy()
+            except Exception:
+                pass
+    except Exception as _exc:
+        _why = "{0}失败：{1}".format(_step, _exc)
+    def _type_census(_fl):
+        _c = {}
+        for _f in _fl:
+            try:
+                _t = int(uf.Modeling.AskFaceData(
+                    _f.Tag)[0])
+            except Exception:
+                continue
+            _c[_t] = _c.get(_t, 0) + 1
+        return _c
+
+    _cen0 = _type_census(_faces0)
+    _n1 = None
+    if _ok:
+        try:
+            _n1 = len(body.GetFaces())
+            _ext1 = body_ext_local(uf, body, frame)
+            if _ext0 is not None and _ext1 is not None:
+                _drift = max(
+                    abs(_ext1[_i] - _ext0[_i])
+                    for _i in range(6))
+                if _drift >= 0.01:
+                    _ok = False
+                    _why = "范围漂移 {0:.3f}".format(
+                        _drift)
+            if _ok and not (0.6 * _n0 <= _n1
+                            <= 1.25 * _n0 + 2):
+                _ok = False
+                _why = "面数变化异常 {0} -> {1}".format(
+                    _n0, _n1)
+            # v196 (study optimize_face_deep.md):
+            # re-typing is invisible to the count /
+            # extents guards -- C23's signature was
+            # transition faces re-fitted as NEW
+            # spheres at an unchanged face count.
+            # A sphere-count increase is never an
+            # adoption we want; roll back.
+            if _ok:
+                _cenA = _type_census(
+                    list(body.GetFaces()))
+                if _cenA.get(18, 0) > _cen0.get(18, 0):
+                    _ok = False
+                    _why = ("球面数增加 {0} -> {1}"
+                            "（过渡面被重拟合为球面，"
+                            "C23 签名）".format(
+                                _cen0.get(18, 0),
+                                _cenA.get(18, 0)))
+        except Exception:
+            _ok = False
+            _why = "优化后实体读取失败"
+    if _ok:
+        _cen1 = _type_census(list(body.GetFaces()))
+        _tn = {16: "圆柱", 17: "圆锥", 18: "球面",
+               19: "圆环", 20: "拉伸面", 22: "平面",
+               23: "混合面", 43: "B样条"}
+        _delta = []
+        for _t in sorted(set(_cen0) | set(_cen1)):
+            if _cen0.get(_t, 0) != _cen1.get(_t, 0):
+                _delta.append("{0} {1}->{2}".format(
+                    _tn.get(_t, str(_t)),
+                    _cen0.get(_t, 0), _cen1.get(_t, 0)))
+        lines.append(
+            "优化面（前置）：{0} 面 -> {1} 面（B 样条转"
+            "解析/碎面合并，分类改读真值{2}）{3}".format(
+                _n0, _n1, _tol_note,
+                "；类型变化：" + "，".join(_delta)
+                if _delta else "；类型无变化"))
+        try:
+            _sess.DeleteUndoMark(_m)
+        except Exception:
+            pass
+    else:
+        try:
+            _sess.UndoToMark(_m, None)
+        except Exception:
+            pass
+        try:
+            _sess.DeleteUndoMark(_m)
+        except Exception:
+            pass
+        lines.append(
+            "优化面（前置）：未采用（{0}），按原实体"
+            "继续".format(_why or "构建器不可用"))
+
+
+def offset_faces_oneshot(work, faces, gap_value, lines):
+    """v172 (case C14): ONE Offset Face feature for the whole
+    face set at ONE uniform distance -- the user's manual
+    circle procedure (journal, 2026-12-03): select every
+    remaining face, deselect the Z faces, one offset. All
+    faces move simultaneously, so the kernel never loses
+    the shared-edge mapping the way v171's per-distance
+    groups did. Checked commit (an error-state feature
+    rolls back and counts as a failure, never as a silent
+    success). On failure the set splits in half and retries
+    -- traced in the listing -- down to single faces.
+    Returns (ok_count, fail_count).
+
+    SIGN (v175, case C14g): gap_value is the pipeline's
+    POSITIVE shrink magnitude (the dialog handler stores
+    gap = abs(entered value)). The builder distance is
+    its NEGATIVE, exactly as in the proven offset_group
+    (Distance.Value = -d). v172-v174 passed the positive
+    magnitude straight through, so every face moved ALONG
+    its normal and the part GREW by the gap on all sides
+    (field-verified on PM241249-B05: every side plane sat
+    exactly +0.030 outward, volume 3.15 vs correct 2.56)."""
+    if not faces:
+        return 0, 0
+    builder = work.Features.CreateOffsetFaceBuilder(
+        NXOpen.Features.OffsetFace.Null)
+    try:
+        sc = builder.FaceCollector
+        rule = None
+        try:
+            rule = work.ScRuleFactory.CreateRuleFaceDumb(faces)
+        except Exception:
+            rule = work.ScRuleFactory.CreateRuleBaseFaceDumb(
+                faces)
+        sc.ReplaceRules([rule], False)
+        builder.Distance.Value = -gap_value
+        _commit_feature_checked(builder, work)
+        lines.append("偏置 {0:.3f} mm | {1} 个面 | 成功"
+                     .format(abs(gap_value), len(faces)))
+        return len(faces), 0
+    except Exception as exc:
+        if len(faces) <= 1:
+            lines.append("偏置 {0:.3f} mm | 1 个面 | 失败"
+                         "（{1}）".format(abs(gap_value), exc))
+            return 0, 1
+        lines.append("整组偏置失败（{0} 个面：{1}），拆半重试"
+                     .format(len(faces), exc))
+        mid = len(faces) // 2
+        ok1, f1 = offset_faces_oneshot(
+            work, faces[:mid], gap_value, lines)
+        ok2, f2 = offset_faces_oneshot(
+            work, faces[mid:], gap_value, lines)
+        return ok1 + ok2, f1 + f2
+    finally:
+        builder.Destroy()
+
+
+def delete_faces(work, faces):
+    builder = work.Features.CreateDeleteFaceBuilder(
+        NXOpen.Features.DeleteFace.Null)
+    try:
+        # v179 (parameter study, 2026-12-04): pin the two
+        # load-bearing settings this function silently
+        # rode on. Type: the official reference publishes
+        # no default for it; the program's dumb-enumerated
+        # deletes have always effectively run as plain
+        # Face deletes (the user's journal used
+        # FaceEdgeBlend with connected-blend SEEDS --
+        # the expansion there came from the seed rule,
+        # not the Type; our enumerated sets reproduce
+        # his results under Face, field-verified v174+).
+        # Heal=True is the documented default and the
+        # whole pipeline depends on healed solids.
+        try:
+            builder.Type = (
+                NXOpen.Features.DeleteFaceBuilder
+                .SelectTypes.Face)
+            builder.Heal = True
+        except Exception:
+            pass
+        # The user's manual deletes ran with the face/edge
+        # blend preference on Cliff (journal, 2026-12-03).
+        try:
+            builder.FaceEdgeBlendPreference = (
+                NXOpen.Features.DeleteFaceBuilder
+                .FaceEdgeBlendPreferenceOptions.Cliff)
+        except Exception:
+            pass
+        sc = builder.FaceCollector
+        rule = None
+        try:
+            rule = work.ScRuleFactory.CreateRuleFaceDumb(faces)
+        except Exception:
+            rule = work.ScRuleFactory.CreateRuleBaseFaceDumb(faces)
+        sc.ReplaceRules([rule], False)
+        # v179: checked commit (the v167 pattern) -- a
+        # delete feature carrying latent errors used to
+        # surface only downstream, where it poisoned
+        # whole-tree operations.
+        return _commit_feature_checked(builder, work)
+    finally:
+        builder.Destroy()
+
+
+def delete_blend_faces(work, faces):
+    """v140, case S14: delete BLEND faces through the
+    builder's dedicated Blend type (official NXOpen
+    reference: DeleteFaceBuilder.Type = SelectTypes.Blend
+    with the faces in BlendCollector, available since
+    NX9). The generic Face delete heals by extending the
+    neighbours generically and refuses some blends
+    outright ("cannot add the geometry needed"); the
+    Blend type un-blends instead. Only ever called after
+    the generic delete of the same face has failed."""
+    builder = work.Features.CreateDeleteFaceBuilder(
+        NXOpen.Features.DeleteFace.Null)
+    try:
+        builder.Type = (NXOpen.Features.DeleteFaceBuilder
+                        .SelectTypes.Blend)
+        try:
+            builder.Heal = True
+        except Exception:
+            pass
+        sc = builder.BlendCollector
+        rule = None
+        try:
+            rule = work.ScRuleFactory.CreateRuleFaceDumb(faces)
+        except Exception:
+            rule = work.ScRuleFactory.CreateRuleBaseFaceDumb(faces)
+        sc.ReplaceRules([rule], False)
+        # v179: checked commit, same as delete_faces.
+        return _commit_feature_checked(builder, work)
+    finally:
+        builder.Destroy()
+
+
+_BOOL_PATHS = [0, 0]
+
+
+def _boolean_body(work, target, tool, op):
+    """One boolean operation (op = BooleanType member).
+    v163: CLASSIC builder first. The collector builder
+    references its tool by a DUMB rule (by tag); when
+    Remove Parameters later dissolves the feature tree,
+    that dumb tool reference goes stale and the removal
+    fails with "未选择工具实体" -- field-proven v161/
+    v162 (the in-dialog finish removal failed so, the
+    user's manual removal on the result failed so, yet
+    the same RemoveParameters pattern on a pristine body
+    in a standalone journal succeeded, 2026-12-02
+    diagnostic). A manual-style boolean owns its tool
+    parametrically and dissolves cleanly. The collector
+    path stays as fallback."""
+    try:
+        null_obj = NXOpen.Features.BooleanFeature.Null
+    except Exception:
+        null_obj = None
+    try:
+        bb = work.Features.CreateBooleanBuilder(null_obj)
+        try:
+            bb.Operation = op
+            bb.Targets.Add(target)
+            bb.Tools.Add(tool)
+            bb.Commit()
+            _BOOL_PATHS[0] += 1
+            return target
+        finally:
+            try:
+                bb.Destroy()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    bb = work.Features.CreateBooleanBuilderUsingCollector(
+        null_obj)
+    try:
+        bb.Operation = op
+        try:
+            bb.Targets.Add(target)
+        except Exception:
+            sct = work.ScCollectors.CreateCollector()
+            rulet = work.ScRuleFactory.CreateRuleBodyDumb(
+                [target])
+            sct.ReplaceRules([rulet], False)
+            bb.TargetBodyCollector = sct
+        sc = work.ScCollectors.CreateCollector()
+        rule = work.ScRuleFactory.CreateRuleBodyDumb([tool])
+        sc.ReplaceRules([rule], False)
+        bb.ToolBodyCollector = sc
+        bb.Commit()
+        _BOOL_PATHS[1] += 1
+    finally:
+        try:
+            bb.Destroy()
+        except Exception:
+            pass
+    return target
+
+
+def intersect_body(work, target, tool):
+    """Intersect tool with target (mirrors subtract_body;
+    the result replaces the target body). v141: used to
+    sector the cone-cut tube by the skirt planes."""
+    return _boolean_body(
+        work, target, tool,
+        NXOpen.Features.Feature.BooleanType.Intersect)
+
+
+def axis_data(uf, face):
+    """(point on axis, unit axis direction) for a cylinder
+    or cone face, from UF_MODL_ask_face_data (official UF
+    reference: for cylinder/cone, point = position on the
+    axis, dir = axis direction). None on any failure."""
+    try:
+        data = uf.Modeling.AskFaceData(face.Tag)
+    except Exception:
+        return None
+    if int(data[0]) not in (FT_CYLINDER, FT_CONE):
+        return None
+    try:
+        pt = [float(data[1][0]), float(data[1][1]),
+              float(data[1][2])]
+        dr = [float(data[2][0]), float(data[2][1]),
+              float(data[2][2])]
+    except Exception:
+        return None
+    ln = math.sqrt(sum(c * c for c in dr))
+    if ln < 1e-12:
+        return None
+    return pt, [c / ln for c in dr]
+
+
+def cone_data(uf, face):
+    """(point on axis, unit axis dir, radius at that point,
+    half angle in radians) for a cone face, from
+    UF_MODL_ask_face_data (official UF reference: for a
+    cone, radius is taken at the returned point on the
+    axis and rad_data is the half angle in radians).
+    None on any failure."""
+    try:
+        data = uf.Modeling.AskFaceData(face.Tag)
+    except Exception:
+        return None
+    if int(data[0]) != FT_CONE:
+        return None
+    try:
+        pt = [float(data[1][0]), float(data[1][1]),
+              float(data[1][2])]
+        dr = [float(data[2][0]), float(data[2][1]),
+              float(data[2][2])]
+        radius = float(data[4])
+        half = float(data[5])
+    except Exception:
+        return None
+    ln = math.sqrt(sum(c * c for c in dr))
+    if ln < 1e-12:
+        return None
+    return (pt, [c / ln for c in dr], radius, half)
+
+
+def sphere_data(uf, face):
+    """(centre, radius) for a sphere face, from
+    UF_MODL_ask_face_data (official UF reference: for
+    a sphere, point = center position and radius =
+    the sphere radius). None on any failure."""
+    try:
+        data = uf.Modeling.AskFaceData(face.Tag)
+    except Exception:
+        return None
+    if int(data[0]) != FT_SPHERE:
+        return None
+    try:
+        ctr = [float(data[1][0]), float(data[1][1]),
+               float(data[1][2])]
+        radius = float(data[4])
+    except Exception:
+        return None
+    return (ctr, radius)
+
+
+def _win_of(uf, face):
+    """Restore search window for a deleted round/chamfer:
+    half its bbox diagonal + margin. Segments of the
+    original edge all lie inside it; unrelated edges of
+    the same face pair lie outside."""
+    fb = face_box(uf, face)
+    if fb is None:
+        return None
+    diag = math.sqrt(sum((fb[3 + i] - fb[i]) ** 2
+                         for i in range(3)))
+    return diag / 2.0 + 0.75
+
+
+def find_edges_between(uf, face_a, tag_b, near_pt, window):
+    """ALL edges of face_a whose other face is tag_b and
+    whose midpoint lies within `window` of near_pt. After
+    the rounds are deleted and the model heals, one
+    original round's sharp edge can come back as several
+    segments; the operator re-blending by hand picks every
+    segment he sees on the sharp model (user demo,
+    2026-11-19), so the restore must take them all."""
+    out = []
+    try:
+        edges = face_a.GetEdges()
+    except Exception:
+        edges = []
+    for edge in edges:
+        if tag_b not in edge_face_tags(uf, edge):
+            continue
+        if near_pt is None or window is None:
+            out.append(edge)
+            continue
+        mid = edge_midpoint(edge)
+        if mid is None:
+            out.append(edge)
+            continue
+        dd = math.sqrt(sum((mid[i] - near_pt[i]) ** 2
+                           for i in range(3)))
+        if dd <= window:
+            out.append(edge)
+    return out
+
+
+def find_edge_between(uf, face_a, tag_b, near_pt):
+    """The edge of face_a whose other face is tag_b; if several,
+    the one whose midpoint is nearest to near_pt."""
+    cands = []
+    try:
+        edges = face_a.GetEdges()
+    except Exception:
+        edges = []
+    for edge in edges:
+        if tag_b in edge_face_tags(uf, edge):
+            cands.append(edge)
+    if not cands:
+        return None
+    if len(cands) == 1 or near_pt is None:
+        return cands[0]
+    best = None
+    best_d = None
+    for edge in cands:
+        mid = edge_midpoint(edge)
+        if mid is None:
+            return edge
+        dist = sum((mid[i] - near_pt[i]) ** 2 for i in range(3))
+        if best_d is None or dist < best_d:
+            best_d = dist
+            best = edge
+    return best
+
+
+def edge_against_restored(uf, face_a, missing_ctr, known_tags,
+                          fresh_by_tag, near_pt, window):
+    """v139: the edge of face_a against a RESTORED feature
+    face -- a deleted round/chamfer that was rebuilt under a
+    NEW tag in an earlier phase, so a tag-based lookup for
+    the original face can never match it. The restored face
+    is identified geometrically: a current face whose tag is
+    not one of the original faces (known_tags) and whose
+    centre lies within 0.35 of the missing face's recorded
+    centre (missing_ctr). Among face_a's edges against such
+    faces, return the best by (centre distance, midpoint
+    distance to near_pt), requiring the midpoint within
+    `window` of near_pt when a window is given; else None.
+    Only ever called after the tag-based lookup has failed,
+    so it cannot change a restore that already works."""
+    if missing_ctr is None:
+        return None
+    best = None
+    best_key = None
+    try:
+        edges = face_a.GetEdges()
+    except Exception:
+        edges = []
+    for e in edges:
+        for t in edge_face_tags(uf, e):
+            if t == face_a.Tag or t in known_tags:
+                continue
+            of = fresh_by_tag.get(t)
+            if of is None:
+                continue
+            oc = face_center(uf, of)
+            if oc is None:
+                continue
+            dc = math.sqrt(sum(
+                (oc[i] - missing_ctr[i]) ** 2
+                for i in range(3)))
+            if dc > 0.35:
+                continue
+            mid = edge_midpoint(e)
+            if mid is None:
+                continue
+            dm = 0.0
+            if near_pt is not None:
+                dm = math.sqrt(sum(
+                    (mid[i] - near_pt[i]) ** 2
+                    for i in range(3)))
+                if window is not None and dm > window:
+                    continue
+            key = (dc, dm)
+            if best_key is None or key < best_key:
+                best_key = key
+                best = e
+    return best
+
+
+def apply_reblends(work, edge_radius_pairs, tangent=False,
+                   log=None, manual_settings=False,
+                   seed_edges=None, seed_radius=None,
+                   seg_faces=False):
+    """One Edge Blend feature for all (edge, radius) pairs, so
+    corners where blended edges meet get proper corner patches.
+    Returns the number of edges blended.
+
+    Default: a dumb rule listing exactly the claimed edges
+    (user, 2026-11-19). manual_settings=True applies the
+    builder settings of the user's manual blend dialog
+    (journals, 2026-12-03): tolerance 0.01, patch complex
+    geometry areas, limit failing areas, roll over smooth
+    edges, etc. tangent=True kept for the record: v172/v173
+    used multiple-seed tangent rules for the CIRCLE grouped
+    blend and NX propagated past the claimed edges (69
+    faces instead of 31 on PM241249-B05, volume GREW) --
+    the user ruled on 2026-12-03: "不是封闭的型腔，不要用
+    相切曲线" (tangent chains only for closed-cavity
+    loops). v174: the CIRCLE grouped blend is the user's
+    re-recorded manual restore -- DUMB rules on exactly
+    the claimed edges, with his builder settings."""
+    builder = work.Features.CreateEdgeBlendBuilder(
+        NXOpen.Features.EdgeBlend.Null)
+    try:
+        if tangent or manual_settings:
+            _vals = [
+                ("Tolerance", 0.01),
+                ("AllInstancesOption", False),
+                ("RemoveSelfIntersection", True),
+                ("PatchComplexGeometryAreas", True),
+                ("LimitFailingAreas", True),
+                ("ConvexConcaveY", False),
+                ("RollOverSmoothEdge", True),
+                ("RollOntoEdge", True),
+                ("MoveSharpEdge", True),
+                ("TrimmingOption", False),
+            ]
+            for _nm, _val in _vals:
+                try:
+                    setattr(builder, _nm, _val)
+                except Exception as _exc:
+                    if log is not None:
+                        log("倒圆设置 {0} 未生效：{1}".format(
+                            _nm, _exc))
+            _enums = [
+                ("OverlapOption",
+                 NXOpen.Features.EdgeBlendBuilder.Overlap
+                 .AnyConvexityRollOver),
+                ("BlendOrder",
+                 NXOpen.Features.EdgeBlendBuilder
+                 .OrderOfBlending.ConvexFirst),
+                ("SetbackOption",
+                 NXOpen.Features.EdgeBlendBuilder.Setback
+                 .IncludeWithCorner),
+                ("BlendFaceContinuity",
+                 NXOpen.Features.EdgeBlendBuilder
+                 .FaceContinuity.Tangent),
+            ]
+            for _nm, _val in _enums:
+                try:
+                    setattr(builder, _nm, _val)
+                except Exception as _exc:
+                    if log is not None:
+                        log("倒圆设置 {0} 未生效：{1}".format(
+                            _nm, _exc))
+        if seg_faces:
+            # v178 (case C17): adaptation rung — segment
+            # the blend face to match the segments of the
+            # (healed, often segmented) support faces it
+            # rolls over (official NXOpen property
+            # SegmentBlendFaces; study notes in
+            # nx_edge_blend_study.md).
+            try:
+                builder.SegmentBlendFaces = True
+            except Exception as _exc:
+                if log is not None:
+                    log("倒圆设置 SegmentBlendFaces 未生效"
+                        "：{0}".format(_exc))
+        if seed_edges is not None:
+            # v177 (case C16): the user's manual restore
+            # for a closed ring network (journal 2,
+            # solid 2): ONE tangent rule whose seeds are
+            # a few spread claimed edges, ONE chainset
+            # at the dominant radius -- the kernel's
+            # propagation walks the rings and terminates
+            # the corner spheres/tori itself. The caller
+            # verifies the face-count delta and rolls
+            # back on overshoot.
+            sc = work.ScCollectors.CreateCollector()
+            rule = work.ScRuleFactory \
+                .CreateRuleEdgeMultipleSeedTangent(
+                    list(seed_edges), 0.5, True)
+            sc.ReplaceRules([rule], False)
+            builder.AddChainset(
+                sc, "{0:.10g}".format(seed_radius))
+            _commit_feature_checked(builder, work)
+            return len(seed_edges)
+        by_radius = {}
+        for _pair in edge_radius_pairs:
+            edge, radius = _pair[0], _pair[1]
+            by_radius.setdefault(round(radius, 4),
+                                  []).append(edge)
+        count = 0
+        for radius in by_radius:
+            edges = by_radius[radius]
+            sc = work.ScCollectors.CreateCollector()
+            if tangent:
+                rule = work.ScRuleFactory \
+                    .CreateRuleEdgeMultipleSeedTangent(
+                        edges, 0.5, True)
+            else:
+                rule = work.ScRuleFactory.CreateRuleEdgeDumb(
+                    edges)
+            sc.ReplaceRules([rule], False)
+            builder.AddChainset(sc, "{0:.10g}".format(radius))
+            count += len(edges)
+        _commit_feature_checked(builder, work)
+        return count
+    finally:
+        builder.Destroy()
+
+
+
+def _claim_cycle_fraction(pairs):
+    """v177 (case C16): what fraction of the claimed
+    edges lie on a cycle of the claim graph (vertices =
+    edge endpoints)? The user's tangent rule (2026-12-03)
+    allows tangent chains for closed loops only; his
+    solid-2 claim network is a system of closed rings
+    (nearly every edge on a cycle), while solid 1's open
+    network is mostly bridges. A closed (vertex-less)
+    edge counts as a cycle of its own. Returns
+    (fraction, n_cycle, n_edges); (0.0, 0, n) when the
+    graph cannot be built."""
+    ends = []
+    for _pr in pairs:
+        try:
+            _vs = _pr[0].GetVertices()
+            _pts = [(round(float(v.X), 2), round(float(v.Y), 2),
+                     round(float(v.Z), 2)) for v in _vs]
+        except Exception:
+            _pts = []
+        ends.append(_pts)
+    n = len(ends)
+    if n == 0:
+        return (0.0, 0, 0)
+    adj = {}
+    for _i, _pts in enumerate(ends):
+        if len(_pts) >= 2:
+            _a, _b = _pts[0], _pts[-1]
+        elif len(_pts) == 1:
+            _a = _b = _pts[0]
+        else:
+            _a = _b = ("closed", _i)
+        adj.setdefault(_a, []).append((_b, _i))
+        adj.setdefault(_b, []).append((_a, _i))
+    # Iterative DFS bridge finding (Tarjan lowlink).
+    disc = {}
+    low = {}
+    bridges = set()
+    timer = [0]
+    for _root in list(adj):
+        if _root in disc:
+            continue
+        stack = [(_root, -1, iter(adj[_root]))]
+        disc[_root] = low[_root] = timer[0]
+        timer[0] += 1
+        while stack:
+            _v, _pe, _it = stack[-1]
+            _adv = None
+            for _w, _ei in _it:
+                if _ei == _pe:
+                    continue
+                if _w not in disc:
+                    _adv = (_w, _ei)
+                    break
+                if disc[_w] < disc[_v]:
+                    low[_v] = min(low[_v], disc[_w])
+            if _adv is not None:
+                _w, _ei = _adv
+                disc[_w] = low[_w] = timer[0]
+                timer[0] += 1
+                stack.append((_w, _ei, iter(adj[_w])))
+                continue
+            stack.pop()
+            if stack:
+                _p = stack[-1][0]
+                low[_p] = min(low[_p], low[_v])
+                if low[_v] > disc[_p]:
+                    bridges.add(_pe)
+    n_cycle = n - len(bridges)
+    return (n_cycle / float(n), n_cycle, n)
+
+
+def _spread_seed_edges(pool_pairs, max_seeds=5):
+    """v177 (case C16): pick up to max_seeds claimed
+    edges spread over the claim network, mimicking the
+    user's manual seed choice (journal 2: three seeds,
+    one per ring zone, spread along the part). Starts
+    from the longest-chord edge, then farthest-point
+    sampling on edge midpoints. Returns edge objects."""
+    _items = []
+    for _pr in pool_pairs:
+        _mid = edge_midpoint(_pr[0])
+        if _mid is None:
+            continue
+        _items.append((_pr[0], _mid, edge_chord(_pr[0])))
+    if not _items:
+        return []
+    _items.sort(key=lambda t: -t[2])
+    _chosen = [_items[0]]
+    while len(_chosen) < min(max_seeds, len(_items)):
+        _best, _bd = None, -1.0
+        for _it in _items:
+            if any(_it[0] is _c[0] for _c in _chosen):
+                continue
+            _d = min(math.sqrt(sum(
+                (_it[1][t] - _c[1][t]) ** 2 for t in range(3)))
+                for _c in _chosen)
+            if _d > _bd:
+                _bd, _best = _d, _it
+        if _best is None:
+            break
+        _chosen.append(_best)
+    return [c[0] for c in _chosen]
+
+
+def body_box(uf, body):
+    box = uf.ModlGeneral.AskBoundingBox(body.Tag)
+    return [float(v) for v in box]
+
+
+def box_centre(box):
+    return [(box[0] + box[3]) / 2.0, (box[1] + box[4]) / 2.0,
+            (box[2] + box[5]) / 2.0]
+
+
+def split_body_by_plane(work, body, origin, normal):
+    """Split a solid body by a plane; returns the two pieces."""
+    before = set(b.Tag for b in work.Bodies)
+    try:
+        null_obj = NXOpen.Features.SplitBody.Null
+    except Exception:
+        null_obj = None
+    sb = work.Features.CreateSplitBodyBuilderUsingCollector(
+        null_obj)
+    try:
+        try:
+            sb.TargetBody.Add(body)
+        except Exception:
+            sc = work.ScCollectors.CreateCollector()
+            rule = work.ScRuleFactory.CreateRuleBodyDumb(
+                [body])
+            sc.ReplaceRules([rule], False)
+            sb.TargetBodyCollector = sc
+        sb.BooleanTool.ToolOption = (
+            NXOpen.GeometricUtilities.BooleanToolBuilder
+            .BooleanToolType.NewPlane)
+        plane = work.Planes.CreatePlane(
+            NXOpen.Point3d(float(origin[0]), float(origin[1]),
+                           float(origin[2])),
+            NXOpen.Vector3d(float(normal[0]), float(normal[1]),
+                            float(normal[2])),
+            NXOpen.SmartObject.UpdateOption.WithinModeling)
+        sb.BooleanTool.FacePlaneTool.ToolPlane = plane
+        feat = sb.Commit()
+    finally:
+        try:
+            sb.Destroy()
+        except Exception:
+            pass
+    result = []
+    try:
+        for b in feat.GetBodies():
+            if b is not None and b.IsSolidBody:
+                result.append(b)
+    except Exception:
+        result = []
+    if len(result) != 2:
+        result = [b for b in work.Bodies
+                  if b.IsSolidBody
+                  and (b.Tag == body.Tag or b.Tag not in before)]
+    if len(result) != 2:
+        raise Exception(
+            "分割未产生两个实体（得到 {0} 个）".format(len(result)))
+    return result
+
+
+class TempWcs(object):
+    """Temporary work coordinate system (user's design,
+    2026-11-23 14:09): when the operator picks a face,
+    build a TEMPORARY WCS from this run's frame (Z = the
+    picked face's axis) and let it govern the whole run,
+    so WCS-relative operations (Move Object's Delta XYZ)
+    follow the electrode instead of whatever WCS the
+    file happens to carry. On stop, the original WCS is
+    restored and the temporary CSYS deleted. This
+    replaces every coordinate the code used to READ or
+    INFER itself (the WCS orientation read that silently
+    threw, the conversion built on it): the run's only
+    coordinate facts now come from the operator's pick,
+    materialised as a real NX object."""
+
+    def __init__(self):
+        self.active = False
+        self._tag = None
+        self._obj = None
+        self._old_tag = None
+        self._old_obj = None
+
+    def start(self, work, uf, frame, origin, lines):
+        o = origin or (0.0, 0.0, 0.0)
+        o = [float(o[0]), float(o[1]), float(o[2])]
+        mat = [float(frame[0][0]), float(frame[0][1]),
+               float(frame[0][2]),
+               float(frame[1][0]), float(frame[1][1]),
+               float(frame[1][2]),
+               float(frame[2][0]), float(frame[2][1]),
+               float(frame[2][2])]
+        try:
+            self._old_tag = uf.Csys.AskWcs()
+        except Exception:
+            self._old_tag = None
+        # Path 1: a UF temporary CSYS (never saved with
+        # the part). CreateTempCsys takes a MA
