@@ -1,0 +1,1918 @@
+                   _vok = False
+                    for _f in inner.GetFaces():
+                        _cd = cone_data(self.uf, _f)
+                        if _cd is None:
+                            continue
+                        _cp2, _cd2, _cr2, _ch2 = _cd
+                        if abs(_ch2 - spec["half"]) \
+                                > 0.001:
+                            continue
+                        if _pt_line_dist(_cp2, _Ap,
+                                         _a1) > 0.002:
+                            continue
+                        _sd = v_dot(
+                            [_cp2[i] - _Ap[i]
+                             for i in range(3)], _a1)
+                        if abs(_cr2 - _r(_sd)) > 0.002:
+                            continue
+                        _vok = True
+                        break
+                    tool = None
+                    if not _vok:
+                        why = "内锥方向验证未通过"
+                    elif spec.get("patch"):
+                        # v155, case C13: a ring cone
+                        # PATCH is a CONVEX cap -- the
+                        # material lies INSIDE its cone.
+                        # PROOF (v154 STEP diff): the
+                        # original cone's outward normal
+                        # is (radial +0.70, z -0.71) --
+                        # out of the cone volume; the
+                        # v150-v154 SOLID frustum tool
+                        # produced the exact opposite
+                        # normal (radial -0.70, z +0.71)
+                        # -- a conical SOCKET, not the
+                        # cap. (The v150 shell attempt
+                        # failed because its outer body
+                        # was a widened CONE, not the
+                        # round's cylinder.) The removal
+                        # region is the healed round
+                        # column minus the cone interior,
+                        # so the tool is the SHELL:
+                        # current-round cylinder rod
+                        # minus the solid frustum, both
+                        # ending at the crossing (v154).
+                        _fkr = (face_kind_radius(
+                            self.uf, _round_face)
+                            if _round_face is not None
+                            else None)
+                        if _fkr is None or float(
+                                _fkr[1]) <= 0.004:
+                            why = "取不到当前圆角半径"
+                        else:
+                            _Rcur = float(_fkr[1])
+                            _rr0 = spec.get(
+                                "round_radius")
+                            if _rr0 is not None:
+                                _rim_hi = abs(
+                                    _r(spec["s_hi"])
+                                    - _rr0) <= abs(
+                                    _r(spec["s_lo"])
+                                    - _rr0)
+                            else:
+                                _rim_hi = True
+                            _s_rim = (_s_hi if _rim_hi
+                                      else _s_lo)
+                            _s_far = (_s_lo if _rim_hi
+                                      else _s_hi)
+                            _s_ext = (_s_far - 0.06
+                                      if _rim_hi else
+                                      _s_far + 0.06)
+                            _s0 = min(_s_ext, _s_rim)
+                            _s1 = max(_s_ext, _s_rim)
+                            _rbp = [_Ap[i] + _s0 * _a1[i]
+                                    for i in range(3)]
+                            # v168: the shell rod is
+                            # widened by 0.02 beyond the
+                            # current round. OCC replica
+                            # (v167 result as target): the
+                            # R_cur shell overlaps the
+                            # target by only ~3e-05 mm3
+                            # over its full 360 degrees --
+                            # the final subtract is a
+                            # micro boolean and NX refuses
+                            # it as "tool completely
+                            # outside target". The added
+                            # annulus is air-side in the
+                            # original geometry (beyond
+                            # the round the cone cap is
+                            # bounded by the skirts and
+                            # the bottom), so the imposed
+                            # cone is unchanged while the
+                            # tool gains overlap wherever
+                            # the heal overshot the round.
+                            _rod, _rerr = \
+                                _make_cylinder_body(
+                                    work, _rbp, _a1,
+                                    2.0 * (_Rcur + 0.02),
+                                    _s1 - _s0,
+                                    trace=lines)
+                            if _rod is None:
+                                why = (_rerr
+                                       or "圆柱界创建失败")
+                            else:
+                                tool = subtract_body(
+                                    work, _rod, inner)
+                                lines.append(
+                                    "圆锥精确构造：壳体工具"
+                                    "已成形（圆柱−锥段）")
+                    else:
+                        outer, _err = _make_cone_body(
+                            work, _base_pt, _a1,
+                            2.0 * (_r(_s_lo) + 0.30),
+                            2.0 * (_r(_s_hi) + 0.30), _H,
+                            trace=lines)
+                        if outer is None:
+                            why = _err or "外锥创建失败"
+                        else:
+                            tool = subtract_body(
+                                work, outer, inner)
+                            lines.append(
+                                "圆锥精确构造：锥管已成形")
+                    def _skirt_sector(_tool):
+                        # Sector the tube by the two
+                        # current skirt planes (their
+                        # own half-spaces: the tool's
+                        # side faces land exactly on
+                        # the skirt planes).
+                        for (_pc0, _pn0) \
+                                in spec["skirts"]:
+                            _cur_pl = None
+                            _want = [_pc0[i] + _T[i]
+                                     for i in range(3)]
+                            # v154: NEAREST match wins,
+                            # not the first inside the
+                            # window -- the teeth repeat
+                            # every ~0.55, so a
+                            # neighbouring tooth's
+                            # parallel ring plane sits
+                            # inside the 1.2 window and
+                            # the v153 first-match could
+                            # clip a patch by a foreign
+                            # plane (patches 54/60).
+                            _bd = 1.2
+                            for _f in tgt.GetFaces():
+                                _pl = plane_of(
+                                    self.uf, _f)
+                                if _pl is None:
+                                    continue
+                                if abs(v_dot(
+                                        _pl[1],
+                                        _pn0)) < 0.999:
+                                    continue
+                                _c = face_center(
+                                    self.uf, _f)
+                                if _c is None:
+                                    continue
+                                _dd = math.sqrt(sum(
+                                    (_c[i] - _want[i])
+                                    ** 2
+                                    for i in range(3)))
+                                if _dd < _bd:
+                                    _bd = _dd
+                                    _cur_pl = _pl
+                            if _cur_pl is None:
+                                return None, "找不到当前裙面"
+                            _pt, _pn = _cur_pl
+                            # Outward points away from
+                            # the axis point (the
+                            # material side contains
+                            # _Ap).
+                            _Wo = list(_pn)
+                            if v_dot(_Wo, [
+                                    _side[i] - _pt[i]
+                                    for i in range(3)]
+                                    ) > 0:
+                                _Wo = [-_x for _x
+                                       in _Wo]
+                            _ax = min(
+                                range(3),
+                                key=lambda i:
+                                abs(_Wo[i]))
+                            _a = [0.0, 0.0, 0.0]
+                            _a[_ax] = 1.0
+                            _aw = v_dot(_a, _Wo)
+                            _U = [_a[i] - _Wo[i] * _aw
+                                  for i in range(3)]
+                            _lu = math.sqrt(sum(
+                                _x * _x for _x in _U))
+                            _U = [_x / _lu for _x in _U]
+                            # v143 fix: the block must
+                            # extend INTO the material
+                            # (height along -_Wo, the
+                            # side containing _Ap), so
+                            # the intersect keeps the
+                            # shell's material-side part.
+                            # v141/v142 built it along
+                            # +_Wo (outward): the kept
+                            # tool was the exterior
+                            # wedge, the final subtract
+                            # missed the target entirely
+                            # ("工具体完全在目标体外",
+                            # field log 2026-11-30).
+                            _V = cross(_U, _Wo)
+                            _h = max(0.8 * _BS, 0.30)
+                            _dq = v_dot(
+                                [_side[i] - _pt[i]
+                                 for i in range(3)],
+                                _pn)
+                            _Q = [_side[i] - _dq * _pn[i]
+                                  for i in range(3)]
+                            _org = [_Q[i] - _U[i] * _h
+                                    - _V[i] * _h
+                                    for i in range(3)]
+                            blk, _berr = \
+                                _make_block_body(
+                                    work, _org, _U,
+                                    _V, 2.0 * _h,
+                                    2.0 * _h,
+                                    max(0.85 * _BS, 0.30),
+                                    trace=lines)
+                            if blk is None:
+                                return None, (_berr
+                                              or "裙面块创建失败")
+                            _tool = intersect_body(
+                                work, _tool, blk)
+                            try:
+                                _b2 = body_box(
+                                    self.uf, _tool)
+                            except Exception:
+                                _b2 = None
+                            if _b2:
+                                lines.append(
+                                    "圆锥精确构造：裙面"
+                                    "扇区后工具范围 "
+                                    "({0:.2f}, {1:.2f}, "
+                                    "{2:.2f})-({3:.2f}, "
+                                    "{4:.2f}, {5:.2f})"
+                                    .format(*_b2))
+                        return _tool, ""
+
+                    if tool is not None:
+                            # v146 tracing: the tool's
+                            # bounding box after each
+                            # sectoring stage, with stale
+                            # body detection (a failed
+                            # read is traced, never
+                            # silently passed over).
+                            def _tb(_lbl):
+                                try:
+                                    _b2 = body_box(
+                                        self.uf, tool)
+                                except Exception:
+                                    _b2 = None
+                                if _b2:
+                                    lines.append(
+                                        "圆锥精确构造：{0} "
+                                        "({1:.2f}, {2:.2f}, "
+                                        "{3:.2f})-({4:.2f}, "
+                                        "{5:.2f}, {6:.2f})"
+                                        .format(_lbl,
+                                                *_b2))
+                                else:
+                                    lines.append(
+                                        "圆锥精确构造：{0}"
+                                        "（工具范围读取失败）"
+                                        .format(_lbl))
+                            _tb("锥管范围")
+                            # v146: sector FIRST by the
+                            # radial planes and the
+                            # crease cap, while the tool
+                            # is still the full tube.
+                            # v143-v145 ran the skirt
+                            # intersects first; a radial
+                            # intersect then failed with
+                            # "tool completely outside
+                            # target" on the already-thin
+                            # segment (field logs
+                            # 2026-12-01 00:31/00:54:
+                            # block 1 passed, block 2
+                            # disjoint, with every block
+                            # verified overlapping on
+                            # paper). Intersection is
+                            # commutative, so the order
+                            # is geometrically free; the
+                            # blocks' own bboxes are
+                            # traced before each
+                            # intersect.
+                            if not why:
+                                # v148: a cone PATCH with a
+                                # recorded vertex sector
+                                # uses it directly for the
+                                # radial blocks -- the
+                                # skirt-projection below
+                                # degenerates when a skirt
+                                # normal is parallel to
+                                # the axis (the ring
+                                # patches' bottom plane).
+                                if spec.get("sector"):
+                                    _ers = [
+                                        list(spec["sector"][0]),
+                                        list(spec["sector"][1])]
+                                else:
+                                    _ers = []
+                                    for (_pc0, _pn0) \
+                                            in spec["skirts"]:
+                                        _ep = [_pn0[i]
+                                               - v_dot(
+                                                   _pn0,
+                                                   _a1)
+                                               * _a1[i]
+                                               for i in range(3)]
+                                        _le = math.sqrt(sum(
+                                            _x * _x
+                                            for _x in _ep))
+                                        if _le < 1e-6:
+                                            _ers = []
+                                            break
+                                        _ers.append(
+                                            [_x / _le
+                                             for _x in _ep])
+                                if spec.get("patch"):
+                                    # v150: no radial blocks
+                                    # for patches -- a 180
+                                    # degree sector's two
+                                    # radial planes coincide
+                                    # and the pair of
+                                    # half-spaces annihilates
+                                    # the tool; the skirt
+                                    # planes bound the solid
+                                    # chunk exactly.
+                                    _ers = []
+                                if len(_ers) != 2 and \
+                                        not spec.get("patch"):
+                                    why = "切线方向计算失败"
+                                elif len(_ers) == 2:
+                                    _extra = []
+                                    for _si in range(2):
+                                        _er = _ers[_si]
+                                        _eo = _ers[1 - _si]
+                                        _m = cross(_a1,
+                                                   _er)
+                                        _W = list(_m)
+                                        if v_dot(_W,
+                                                 _eo) < 0:
+                                            _W = [-_x
+                                                  for _x
+                                                  in _W]
+                                        _U2 = list(_er)
+                                        _V2 = cross(_W,
+                                                    _U2)
+                                        _org2 = [
+                                            _Ap[i]
+                                            - _U2[i] * 0.8 * _BS
+                                            - _V2[i] * 0.8 * _BS
+                                            for i in
+                                            range(3)]
+                                        _extra.append(
+                                            (_org2, _U2,
+                                             _V2))
+                                    _Wc = [-_x for _x
+                                           in _a1]
+                                    _U3 = list(_ers[0])
+                                    _V3 = cross(_Wc,
+                                                _U3)
+                                    _cap = [
+                                        _Ap[i]
+                                        + spec["s_hi"]
+                                        * _a1[i]
+                                        for i in range(3)]
+                                    _org3 = [
+                                        _cap[i]
+                                        - _U3[i] * 0.8 * _BS
+                                        - _V3[i] * 0.8 * _BS
+                                        for i in range(3)]
+                                    _extra.append(
+                                        (_org3, _U3, _V3))
+                                    for _xi, (_org2, _U2,
+                                              _V2) in \
+                                            enumerate(
+                                                _extra):
+                                        blk, _berr = \
+                                            _make_block_body(
+                                                work, _org2,
+                                                _U2, _V2,
+                                                1.6 * _BS,
+                                                1.6 * _BS,
+                                                0.85 * _BS,
+                                                trace=lines)
+                                        if blk is None:
+                                            why = (_berr
+                                                   or "扇区块创建失败")
+                                            break
+                                        try:
+                                            _bbb = \
+                                                body_box(
+                                                    self.uf,
+                                                    blk)
+                                        except Exception:
+                                            _bbb = None
+                                        if _bbb:
+                                            lines.append(
+                                                "圆锥精确构造"
+                                                "：扇区块 {0}"
+                                                " 范围 "
+                                                "({1:.2f}, "
+                                                "{2:.2f}, "
+                                                "{3:.2f})-"
+                                                "({4:.2f}, "
+                                                "{5:.2f}, "
+                                                "{6:.2f})"
+                                                .format(
+                                                    _xi + 1,
+                                                    *_bbb))
+                                        tool = intersect_body(
+                                            work, tool, blk)
+                                        lines.append(
+                                            "圆锥精确构造："
+                                            "扇区块 {0} 完成"
+                                            .format(_xi + 1))
+                                        _tb("扇区块 {0} 后"
+                                            "工具范围"
+                                            .format(_xi + 1))
+                            if not why:
+                                lines.append(
+                                    "圆锥精确构造：径向/盖板"
+                                    "扇区完成")
+                            # v154: the v153 rod bound and
+                            # the s_hi cap fallback are GONE --
+                            # the patch frustum now ends at the
+                            # crossing with the current round
+                            # (see the span computation above).
+                            # v151: for patches the skirt
+                            # side test uses a point inside
+                            # the chunk (midway between the
+                            # patch centre and the axis):
+                            # the axis point _Ap can sit on
+                            # the AIR side of a skirt plane
+                            # through the apex (patch 54 in
+                            # the v150 field run: the tool
+                            # stayed disjoint).
+                            _side = _Ap
+                            if spec.get("patch") and \
+                                    spec.get("ctr"):
+                                # v203 (NEW-04 circle cone
+                                # stations): the original
+                                # patch centroid is NOT on
+                                # the material side of the
+                                # CURRENT skirt planes. The
+                                # chamfer strips moved
+                                # inward with the offset
+                                # (0.03), while the cone
+                                # axis stayed; measured on
+                                # NEW-04, the centroid sits
+                                # ~0.002-0.013 on the AIR
+                                # side of both current
+                                # chamfer planes, so the
+                                # skirt sector kept the air
+                                # wedge and every subtract
+                                # reported the tool outside
+                                # the target. Use a point
+                                # on the axis at the
+                                # centroid's height, pushed
+                                # INWARD (away from the
+                                # corner bisector) by 0.10:
+                                # unambiguously material-side
+                                # for both skirts.
+                                _ctr203 = [spec["ctr"][i]
+                                           + _T[i]
+                                           for i in range(3)]
+                                _sh203 = v_dot(
+                                    [_ctr203[i] - _Ap[i]
+                                     for i in range(3)],
+                                    _a1)
+                                _ax203 = [_Ap[i]
+                                          + _sh203 * _a1[i]
+                                          for i in range(3)]
+                                _bv203 = [_ctr203[i]
+                                          - _ax203[i]
+                                          for i in range(3)]
+                                _lb203 = math.sqrt(sum(
+                                    _x * _x
+                                    for _x in _bv203))
+                                if _lb203 > 1e-6:
+                                    _side = [
+                                        _ax203[i]
+                                        - 0.10 * _bv203[i]
+                                        / _lb203
+                                        for i in range(3)]
+                                else:
+                                    _side = _ctr203
+                            elif spec.get("patch"):
+                                # v157: the side point
+                                # sits ON the cone
+                                # surface at mid-span,
+                                # along the recorded
+                                # vertex sector's
+                                # bisector. The
+                                # v151-v155 midway-to-
+                                # axis point lies
+                                # ~0.017 from the axis,
+                                # while the skirt
+                                # planes contain the
+                                # slant edges running
+                                # from the apex ON the
+                                # axis -- at the patch's
+                                # height they pass
+                                # within that distance
+                                # of the axis, so the
+                                # midway point fell on
+                                # the wrong side of a
+                                # skirt in the field
+                                # (v155: the tool was
+                                # sectored into the
+                                # mirrored quadrant;
+                                # 54/60 clipped
+                                # disjoint). A point on
+                                # the surface at the
+                                # sector's centre is on
+                                # the material side of
+                                # every skirt by the
+                                # patch's own
+                                # half-width.
+                                _bis = None
+                                if spec.get("sector"):
+                                    _b0 = [
+                                        spec["sector"][0][i]
+                                        + spec["sector"][1][i]
+                                        for i in range(3)]
+                                    _lb = math.sqrt(sum(
+                                        _x * _x
+                                        for _x in _b0))
+                                    if _lb > 1e-6:
+                                        _bis = [
+                                            _x / _lb
+                                            for _x in _b0]
+                                if _bis is None and \
+                                        spec.get("ctr"):
+                                    _sh = v_dot(
+                                        [_ctr_new[i]
+                                         - _Ap[i]
+                                         for i in range(3)],
+                                        _a1)
+                                    _Ax = [_Ap[i]
+                                           + _sh * _a1[i]
+                                           for i in range(3)]
+                                    _bv = [_ctr_new[i]
+                                           - _Ax[i]
+                                           for i in range(3)]
+                                    _lb = math.sqrt(sum(
+                                        _x * _x
+                                        for _x in _bv))
+                                    if _lb > 1e-6:
+                                        _bis = [
+                                            _x / _lb
+                                            for _x in _bv]
+                                if _bis is not None:
+                                    _sm = 0.5 * (
+                                        _s_lo + _s_hi)
+                                    _side = [
+                                        _Ap[i]
+                                        + _sm * _a1[i]
+                                        + _r(_sm)
+                                        * _bis[i]
+                                        for i in range(3)]
+                            _tool2, _w3 = _skirt_sector(tool)
+                            if _w3:
+                                why = _w3
+                            else:
+                                tool = _tool2
+                            if not why:
+                                lines.append(
+                                    "圆锥精确构造：邻面扇区完成")
+                            if not why:
+                                # v168: trace the tool's
+                                # face count right before
+                                # the final subtract, and
+                                # report that subtract's
+                                # own failure distinctly --
+                                # up to v167 its exception
+                                # text was indistinguishable
+                                # from an upstream boolean's.
+                                try:
+                                    _tf = len(
+                                        tool.GetFaces())
+                                except Exception:
+                                    _tf = -1
+                                lines.append(
+                                    "圆锥精确构造：减法前"
+                                    "工具面数 {0}".format(
+                                        _tf))
+                                try:
+                                    subtract_body(
+                                        work, tgt, tool)
+                                except Exception as _exc:
+                                    why = ("最后减法失败："
+                                           "{0}".format(
+                                               _exc))
+                            # v169, case C13: wedge
+                            # replacement fallback for
+                            # ring cone patches. The shell
+                            # subtract is a micro boolean
+                            # (OCC-measured overlap with
+                            # the target ~3e-05 mm3 over
+                            # the full 360 degrees) and NX
+                            # refuses it as disjoint. The
+                            # wedge path uses only FAT
+                            # booleans: (1) clear the site
+                            # with a skirt-sectored rod of
+                            # radius R_cur + 0.05 -- inside
+                            # the sector and the z-band
+                            # everything beyond the cone
+                            # is air in the final part, so
+                            # clearing to that radius is
+                            # exact; (2) unite the exact
+                            # solid frustum, sectored by
+                            # the same skirts -- it glues
+                            # to the body along both skirt
+                            # planes, its top rim (at the
+                            # crossing its radius IS the
+                            # round's) and the bottom
+                            # face. Any failure leaves
+                            # `why` set and the attempt's
+                            # undo mark rolls everything
+                            # back, exactly as before.
+                            _wedge_done = False
+                            if why and spec.get("patch") \
+                                    and why.startswith(
+                                        "最后减法失败"):
+                                try:
+                                    _w1, _werr = \
+                                        _make_cylinder_body(
+                                            work, _rbp,
+                                            _a1,
+                                            2.0 * (_Rcur
+                                                   + 0.05),
+                                            _s1 - _s0,
+                                            trace=lines)
+                                    if _w1 is None:
+                                        raise Exception(
+                                            _werr or
+                                            "清场圆柱创建失败")
+                                    _w1, _w3 = \
+                                        _skirt_sector(_w1)
+                                    if _w3:
+                                        raise Exception(
+                                            _w3)
+                                    subtract_body(
+                                        work, tgt, _w1)
+                                    _cc, _werr = \
+                                        _make_cone_body(
+                                            work, _base_pt,
+                                            _a1,
+                                            2.0 * _r(_s_lo),
+                                            2.0 * _r(_s_hi),
+                                            _H,
+                                            trace=lines)
+                                    if _cc is None:
+                                        raise Exception(
+                                            _werr or
+                                            "精确锥体创建失败")
+                                    _cc, _w3 = \
+                                        _skirt_sector(_cc)
+                                    if _w3:
+                                        raise Exception(
+                                            _w3)
+                                    unite_bodies(
+                                        work, tgt, _cc)
+                                    why = ""
+                                    _wedge_done = True
+                                    lines.append(
+                                        "圆锥精确构造：楔形"
+                                        "替换完成（清场+"
+                                        "精确锥体合并）")
+                                except Exception as _exc:
+                                    why = ("楔形替换失败："
+                                           "{0}".format(
+                                               _exc))
+                            if not why:
+                                _nf = len(tgt.GetFaces())
+                                if spec.get("patch"):
+                                    lines.append(
+                                        "圆锥精确构造：切后"
+                                        "面数 {0} → {1}"
+                                        .format(n_before,
+                                                _nf))
+                                if _nf != n_before + 1 \
+                                        and not _wedge_done \
+                                        and not (
+                                            spec.get("patch")
+                                            and _nf
+                                            > n_before):
+                                    why = "切后面数变化异常"
+                                elif not self._cone_present(
+                                        bodies, rec,
+                                        _ctr_new):
+                                    why = "切后未检出目标圆锥"
+                                    # v212 diagnostic:
+                                    # list cone faces near
+                                    # station with half
+                                    # angle / centre dist.
+                                    try:
+                                        for _b in bodies.values():
+                                            if _b is None:
+                                                continue
+                                            for _f in _b.GetFaces():
+                                                _cd = cone_data(
+                                                    self.uf, _f)
+                                                if _cd is None:
+                                                    continue
+                                                _c = face_center(
+                                                    self.uf, _f)
+                                                if _c is None:
+                                                    continue
+                                                _dd = math.sqrt(
+                                                    sum((_c[i]
+                                                         - _ctr_new[i]) ** 2
+                                                        for i in range(3)))
+                                                if _dd < 0.6:
+                                                    lines.append(
+                                                        "圆锥诊断：半角"
+                                                        "{0:.4f} 规格"
+                                                        "{1:.4f} 中心距"
+                                                        "{2:.3f}".format(
+                                                            _cd[3],
+                                                            spec["half"],
+                                                            _dd))
+                                    except Exception:
+                                        pass
+                                else:
+                                    ok = True
+            except Exception as exc:
+                why = "{0}".format(exc)
+            if ok:
+                try:
+                    sess.DeleteUndoMark(
+                        mark, "LUX cone cut")
+                except Exception:
+                    pass
+                lines.append(
+                    "圆锥过渡已由精确构造再生（同轴"
+                    "圆锥按恢复圆角轴线定位、局部"
+                    "切除）| 中心 {0:.2f}, {1:.2f}, "
+                    "{2:.2f}".format(
+                        _ctr_new[0], _ctr_new[1],
+                        _ctr_new[2]))
+                return True
+            try:
+                sess.UndoToMark(mark, "LUX cone cut")
+            except Exception:
+                pass
+            try:
+                sess.DeleteUndoMark(mark, "LUX cone cut")
+            except Exception:
+                pass
+            lines.append(
+                "圆锥精确构造失败（{0}），已回滚".format(
+                    why))
+        return False
+
+    def _sphere_present(self, bodies, ctr, radius):
+        """Existence test for the exact-constructed ball
+        corner: a sphere face whose centre is within
+        0.06 of ctr and whose radius matches."""
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                _faces = _b.GetFaces()
+            except Exception:
+                continue
+            for _f in _faces:
+                _sd = sphere_data(self.uf, _f)
+                if _sd is None:
+                    continue
+                if abs(_sd[1] - radius) > 0.01:
+                    continue
+                if math.sqrt(sum(
+                        (_sd[0][i] - ctr[i]) ** 2
+                        for i in range(3))) <= 0.06:
+                    return True
+        return False
+
+    def _sphere_cut(self, work, bodies, sp, nbrs_by_tag,
+                    specs_by_tag, recs, lines):
+        """v148, case C13: regenerate a SPHERE corner
+        patch by exact construction. The blend path
+        failed this corner in six consecutive circle
+        runs (v142-v147): the grouped blend either
+        could not terminate at the corner vertex or
+        closed the corner with a bspline/torus
+        substitute. The sphere is convex (verified
+        offline: its centre lies inside the material),
+        so the construction mirrors _cone_cut: solve
+        the new centre from the three tangent planes
+        (recorded at classification time since v152;
+        their CURRENT equations come from the live
+        faces), then subtract the pocket tool from the
+        healed solid. v153 tool: the centre block is
+        sectored FIRST by the three material half-
+        spaces (shifted 0.02 to the air side) and by
+        three octant half-spaces through the new
+        centre (vertex side only), the ball is
+        subtracted LAST (no enclosed void), and the
+        neighbouring rounds' solids are excluded so
+        the cut stops at their surfaces. Self-guarding:
+        fewer than three
+        independent tangent planes, a missing current
+        plane, or a failed post-check all roll back
+        and leave the blend path to try."""
+        _R = sp["radius"]
+        _O = sp.get("sph_ctr")
+        if _O is None:
+            return False
+        # v149: the tangent planes are NOT reliably
+        # the neighbour rounds' ranked pairs (v148
+        # field run: only 1 of the sphere's three
+        # tangent planes appeared among them -- the
+        # vertical round it also touches is an
+        # offset-class face in circle mode, not a spec
+        # at all). v150: scan EVERY plane rec instead
+        # of a neighbourhood expansion (nbrs_by_tag
+        # only covers round recs, so the two-ring
+        # expansion still missed planes in the v149
+        # field run). A plane qualifies when its
+        # infinite plane sits exactly R from the true
+        # centre AND the perpendicular foot from the
+        # centre lands on the face (inside its
+        # bounding box) near the patch. For NEW-04's
+        # corner this yields exactly the bottom, the
+        # east wall and the north wall (verified from
+        # the STEP entities: centre (12.380, -44.409,
+        # -0.852), centre lying on both neighbour
+        # cylinders' axes).
+        lines.append(
+            "球面精确构造：球心 ({0:.3f}, {1:.3f}, "
+            "{2:.3f}) R {3:.3f}".format(
+                _O[0], _O[1], _O[2], _R))
+        def _scan(_strict):
+            _found = {}
+            for _ptag, _rec in recs.items():
+                if _ptag == sp["tag"]:
+                    continue
+                _pl = plane_of(self.uf, _rec["face"])
+                if _pl is None:
+                    continue
+                _s = v_dot([_O[i] - _pl[0][i]
+                            for i in range(3)], _pl[1])
+                if abs(abs(_s) - _R) > 0.02:
+                    continue
+                if _strict:
+                    _foot = [_O[i] - _s * _pl[1][i]
+                             for i in range(3)]
+                    _fb = face_box(self.uf,
+                                    _rec["face"])
+                    if _fb is None:
+                        continue
+                    if not all(
+                            _fb[i] - 0.06 <= _foot[i]
+                            <= _fb[i + 3] + 0.06
+                            for i in range(3)):
+                        continue
+                    if math.sqrt(sum(
+                            (_foot[i]
+                             - sp["center"][i]) ** 2
+                            for i in range(3))) \
+                            > max(0.13, 1.3 * _R):
+                        continue
+                # Dedupe parallel copies of one plane
+                # (split faces share an equation).
+                _dup = False
+                for _ex in _found.values():
+                    if abs(v_dot(_ex[1], _pl[1])) \
+                            > 0.999 \
+                            and abs(_ex[2] - _s) < 0.01:
+                        _dup = True
+                        break
+                if _dup:
+                    continue
+                _found[_ptag] = (
+                    _pl[0], _pl[1], _s,
+                    face_center(self.uf, _rec["face"]))
+            return _found
+
+        _planes = _scan(True)
+        if len(_planes) < 3:
+            # v151: the strict foot tests rejected the
+            # east/north walls in the v150 field run
+            # (only the bottom passed) for a reason the
+            # offline data cannot reproduce. Retry with
+            # the distance test alone; the determinant
+            # triple choice, the |centre shift| sanity
+            # and the post-cut presence check still
+            # guard the construction.
+            _relaxed = _scan(False)
+            lines.append(
+                "球面精确构造：严格足迹 {0} 个、放宽后 "
+                "{1} 个".format(len(_planes),
+                                len(_relaxed)))
+            if len(_relaxed) > len(_planes):
+                _planes = _relaxed
+        if sp.get("sph_planes") and \
+                len(sp["sph_planes"]) > len(_planes):
+            # v152: prefer the tangent planes recorded
+            # at classification time (original faces
+            # alive); the Phase 3 scan above cannot see
+            # faces the offset replaced.
+            _planes = {}
+            for _pi, _pv in enumerate(
+                    sp["sph_planes"]):
+                _planes[_pi] = tuple(_pv)
+            lines.append(
+                "球面精确构造：改用归类时记录的相切面 "
+                "{0} 个".format(len(_planes)))
+        for _pv in _planes.values():
+            lines.append(
+                "球面精确构造：相切面 法向 "
+                "({0:.2f}, {1:.2f}, {2:.2f}) s "
+                "{3:.3f}".format(
+                    _pv[1][0], _pv[1][1], _pv[1][2],
+                    _pv[2]))
+        if len(_planes) < 3:
+            lines.append(
+                "球面精确构造：相切平面不足（{0} 个），"
+                "跳过".format(len(_planes)))
+            return False
+        _keys = sorted(_planes)
+        _best = None
+        _bd = 0.2
+        for _i in range(len(_keys)):
+            for _j in range(_i + 1, len(_keys)):
+                for _k in range(_j + 1, len(_keys)):
+                    _n1 = _planes[_keys[_i]][1]
+                    _n2 = _planes[_keys[_j]][1]
+                    _n3 = _planes[_keys[_k]][1]
+                    _d = abs(v_dot(_n1, cross(_n2, _n3)))
+                    if _d > _bd:
+                        _bd = _d
+                        _best = (_keys[_i], _keys[_j],
+                                 _keys[_k])
+        if _best is None:
+            lines.append(
+                "球面精确构造：相切平面不独立，跳过")
+            return False
+        # Current equations of the three planes (the
+        # pair faces survive the offsets; find each by
+        # normal + original centre proximity).
+        _allf = []
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                _allf.extend(_b.GetFaces())
+            except Exception:
+                pass
+        _cur = []
+        for _key in _best:
+            _pt0, _n0, _s, _ctr0 = _planes[_key]
+            _hit = None
+            # v160: SIGNED normal + NEAREST centre. The
+            # v159 field run matched the east wall's
+            # equation to an opposite-facing plane (abs
+            # dot passed, first-in-iteration won), the
+            # re-solved centre came out 0.151 off in x
+            # and the 0.15 sanity gate refused the cut.
+            _hitd = None
+            for _f in _allf:
+                _pl = plane_of(self.uf, _f)
+                if _pl is None:
+                    continue
+                if v_dot(_pl[1], _n0) < 0.999:
+                    continue
+                _c = face_center(self.uf, _f)
+                if _c is None or _ctr0 is None:
+                    continue
+                _dd = math.sqrt(sum(
+                    (_c[i] - _ctr0[i]) ** 2
+                    for i in range(3)))
+                if _dd > 1.2:
+                    continue
+                if _hitd is None or _dd < _hitd:
+                    _hitd = _dd
+                    _hit = _pl
+            if _hit is None:
+                lines.append(
+                    "球面精确构造：找不到当前相切面，"
+                    "跳过")
+                return False
+            _cur.append((_hit[0], _hit[1], _s))
+        # Solve n_i . x = n_i . p_i' + s_i.
+        _n1, _n2, _n3 = (_cur[0][1], _cur[1][1],
+                         _cur[2][1])
+        _r1 = v_dot(_n1, _cur[0][0]) + _cur[0][2]
+        _r2 = v_dot(_n2, _cur[1][0]) + _cur[1][2]
+        _r3 = v_dot(_n3, _cur[2][0]) + _cur[2][2]
+        _det = v_dot(_n1, cross(_n2, _n3))
+        if abs(_det) < 0.2:
+            lines.append(
+                "球面精确构造：平面方程奇异，跳过")
+            return False
+        _c23 = cross(_n2, _n3)
+        _c31 = cross(_n3, _n1)
+        _c12 = cross(_n1, _n2)
+        _On = [(_r1 * _c23[i] + _r2 * _c31[i]
+                + _r3 * _c12[i]) / _det
+               for i in range(3)]
+        # v150 sanity: the re-solved centre can only
+        # have moved by the planes' own offsets (each
+        # at most |gap| * sqrt(2) here); a wild solve
+        # means a wrong plane triple -- refuse it and
+        # leave the blend path as the fallback.
+        if math.sqrt(sum((_On[i] - _O[i]) ** 2
+                         for i in range(3))) > 0.15:
+            lines.append(
+                "球面精确构造：重解球心偏移过大"
+                "（{0:.3f}, {1:.3f}, {2:.3f}），"
+                "跳过".format(_On[0], _On[1], _On[2]))
+            return False
+        lines.append(
+            "球面精确构造：新球心 ({0:.3f}, {1:.3f}, "
+            "{2:.3f})".format(_On[0], _On[1], _On[2]))
+        # Target body: the one whose box contains the
+        # new centre; else the nearest by box centre.
+        tgt = None
+        _nd = None
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            _bb = body_box(self.uf, _b)
+            if _bb is None:
+                continue
+            if (_bb[0] - 0.05 <= _On[0] <= _bb[3] + 0.05
+                    and _bb[1] - 0.05 <= _On[1]
+                    <= _bb[4] + 0.05
+                    and _bb[2] - 0.05 <= _On[2]
+                    <= _bb[5] + 0.05):
+                tgt = _b
+                break
+            _bc = [(_bb[i] + _bb[3 + i]) / 2.0
+                   for i in range(3)]
+            _dd = math.sqrt(sum(
+                (_bc[i] - _On[i]) ** 2 for i in range(3)))
+            if _nd is None or _dd < _nd:
+                _nd = _dd
+                tgt = _b
+        if tgt is None:
+            return False
+        sess = NXOpen.Session.GetSession()
+        mark = sess.SetUndoMark(
+            NXOpen.Session.MarkVisibility.Invisible,
+            "LUX sphere cut")
+        ok = False
+        why = ""
+        try:
+            _a = _R + 0.45
+            _w = list(_n1)
+            _lw = math.sqrt(sum(_x * _x for _x in _w))
+            _w = [_x / _lw for _x in _w]
+            _ax = min(range(3),
+                      key=lambda i: abs(_w[i]))
+            _av = [0.0, 0.0, 0.0]
+            _av[_ax] = 1.0
+            _aw = v_dot(_av, _w)
+            _u = [_av[i] - _w[i] * _aw for i in range(3)]
+            _lu = math.sqrt(sum(_x * _x for _x in _u))
+            _u = [_x / _lu for _x in _u]
+            _v = cross(_w, _u)
+            _org = [_On[i] - _a * _u[i] - _a * _v[i]
+                    - _a * _w[i] for i in range(3)]
+            block, _berr = _make_block_body(
+                work, _org, _u, _v, 2.0 * _a, 2.0 * _a,
+                2.0 * _a, trace=lines)
+            if block is None:
+                why = _berr or "角部块创建失败"
+            else:
+                _bb = body_box(self.uf, block)
+                if _bb is None or not (
+                        _bb[0] <= _On[0] - _R
+                        and _bb[1] <= _On[1] - _R
+                        and _bb[2] <= _On[2] - _R
+                        and _bb[3] >= _On[0] + _R
+                        and _bb[4] >= _On[1] + _R
+                        and _bb[5] >= _On[2] + _R):
+                    why = "角部块未包住球体"
+            ball = None
+            if not why:
+                ball, _berr = _make_sphere_body(
+                    work, _On, _R, trace=lines)
+                if ball is None:
+                    why = _berr or "球体创建失败"
+                else:
+                    _vok = False
+                    for _f in ball.GetFaces():
+                        _sd = sphere_data(self.uf, _f)
+                        if _sd is None:
+                            continue
+                        if abs(_sd[1] - _R) > 0.005:
+                            continue
+                        if math.sqrt(sum(
+                                (_sd[0][i] - _On[i]) ** 2
+                                for i in range(3))) > 0.01:
+                            continue
+                        _vok = True
+                        break
+                    if not _vok:
+                        why = "球体验证未通过"
+            tool = None
+            if not why:
+                # v153: sector the SOLID block first and
+                # subtract the ball LAST. v152's order
+                # (block - ball, then intersects) failed
+                # with "tool and target do not fully
+                # intersect": the ball sat enclosed in
+                # the block and the void tool broke the
+                # boolean. Two more bounds make the tool
+                # exactly the corner pocket: (a) each
+                # material half-space block is shifted
+                # 0.02 to the AIR side of its plane, so
+                # the ball cavity never touches the tool
+                # boundary and no tool face coincides
+                # with a target face (the shifted shell
+                # is air; the cut on the target is
+                # unchanged); (b) three OCTANT half-
+                # spaces through the new centre, parallel
+                # to the tangent planes, keep only the
+                # vertex octant -- without them the tool
+                # would scoop good material west/south/
+                # above the ball (the pocket is only the
+                # vertex-side piece; the neighbouring
+                # rounds' own pockets are removed by
+                # their blends afterwards). The ball,
+                # centred on the octant planes, crosses
+                # the sectored chunk's boundary, so the
+                # ball subtract is a clean transversal
+                # boolean with no enclosed void.
+                def _sector(_tool, _pt0, _W, _shift, _H):
+                    _ax = min(range(3),
+                              key=lambda i: abs(_W[i]))
+                    _av = [0.0, 0.0, 0.0]
+                    _av[_ax] = 1.0
+                    _aw = v_dot(_av, _W)
+                    _U = [_av[i] - _W[i] * _aw
+                          for i in range(3)]
+                    _lu = math.sqrt(sum(
+                        _x * _x for _x in _U))
+                    _U = [_x / _lu for _x in _U]
+                    _V = cross(_W, _U)
+                    _te = _a + 0.6
+                    _org2 = [_pt0[i] - _W[i] * _shift
+                             - _U[i] * _te - _V[i] * _te
+                             for i in range(3)]
+                    _blk, _berr = _make_block_body(
+                        work, _org2, _U, _V, 2.0 * _te,
+                        2.0 * _te, _H, trace=lines)
+                    if _blk is None:
+                        return None, (_berr
+                                      or "半空间块创建失败")
+                    _nt = intersect_body(work, _tool, _blk)
+                    if _nt is None:
+                        return None, "半空间求交失败"
+                    return _nt, ""
+
+                tool = block
+                _D = _R + 2.0 * _a + 0.3
+                for (_pt, _pn, _s) in _cur:
+                    _W = [(_pn[i] if _s >= 0 else -_pn[i])
+                          for i in range(3)]
+                    tool, _w2 = _sector(
+                        tool, _pt, _W, 0.02, _D + 0.02)
+                    if tool is None:
+                        why = _w2
+                        break
+                if not why:
+                    lines.append(
+                        "球面精确构造：邻面扇区完成")
+                    for (_pt, _pn, _s) in _cur:
+                        _Wo = [(-_pn[i] if _s >= 0
+                                else _pn[i])
+                               for i in range(3)]
+                        tool, _w2 = _sector(
+                            tool, _On, _Wo, 0.0, _D)
+                        if tool is None:
+                            why = _w2
+                            break
+                if not why:
+                    lines.append(
+                        "球面精确构造：八分体扇区完成")
+                    tool = subtract_body(work, tool, ball)
+                    _tb2 = body_box(self.uf, tool)
+                    if _tb2:
+                        lines.append(
+                            "球面精确构造：工具范围 "
+                            "({0:.2f}, {1:.2f}, {2:.2f})-"
+                            "({3:.2f}, {4:.2f}, {5:.2f})"
+                            .format(*_tb2))
+                    # v153: exclude the neighbouring
+                    # rounds' solids from the tool, so
+                    # the cut stops at their surfaces
+                    # instead of scooping the material
+                    # behind them (after the offset the
+                    # sphere and the rounds CROSS; the
+                    # pocket is bounded by their surfaces,
+                    # not by the ball alone). Two sources:
+                    # (1) live cylinders hugging the new
+                    # centre (the offset-class vertical
+                    # round) -- rod from the LIVE axis and
+                    # radius; (2) restore-spec neighbours
+                    # -- rod at the re-solved axis (the
+                    # round is tangent to two of the three
+                    # planes; its axis sits at its own R
+                    # from both, along their bisector from
+                    # the new centre) with the ORIGINAL
+                    # radius.
+                    _rods = []
+                    for _f in _allf:
+                        try:
+                            _dt = self.uf.Modeling \
+                                .AskFaceData(_f.Tag)
+                        except Exception:
+                            continue
+                        if int(_dt[0]) != FT_CYLINDER:
+                            continue
+                        _ap2 = [float(_dt[1][i])
+                                for i in range(3)]
+                        _ad2 = [float(_dt[2][i])
+                                for i in range(3)]
+                        _rr2 = float(_dt[4])
+                        _ll = math.sqrt(sum(
+                            _x * _x for _x in _ad2))
+                        if _ll < 1e-9 or _rr2 > _R + 0.02:
+                            continue
+                        _ad2 = [_x / _ll for _x in _ad2]
+                        if _pt_line_dist(_On, _ap2, _ad2) \
+                                > _rr2 + 0.03:
+                            continue
+                        _rods.append((_ap2, _ad2, _rr2,
+                                      None))
+                    # v156: candidates are ALL pair
+                    # specs, gated geometrically. The
+                    # v153-v155 scans keyed on neighbour
+                    # tags -- ranked neighbours exclude
+                    # rounds by design, and the ball's
+                    # nbr_tags recording could be
+                    # poisoned by its degenerate pole
+                    # edge -- and built only the live
+                    # rod on three consecutive runs.
+                    # A spec earns a rod when (a) its
+                    # recorded pair normals match two
+                    # of the sphere's current tangent
+                    # planes (SIGNED match: a west
+                    # wall must not pass as the east
+                    # plane), (b) its recorded axis
+                    # agrees with those planes'
+                    # intersection line, (c) the axis
+                    # line passes within R + r of the
+                    # new centre (a tangent round's
+                    # axis does -- exactly through it
+                    # when r == R), and (d) the rod's
+                    # span covers the sphere's own
+                    # station along the axis.
+                    for _nt2, _nsp in (
+                            (specs_by_tag or {}).items()):
+                        if _nsp.get("ball"):
+                            continue
+                        _rr2 = _nsp.get("radius")
+                        _nc = _nsp.get("center")
+                        if _rr2 is None or _nc is None \
+                                or float(_rr2) > _R + 0.02:
+                            continue
+                        # v157: traced, layered matching.
+                        # The v156 geometric scan built
+                        # ZERO spec rods in the field
+                        # although its offline replica
+                        # passed -- one of its silent
+                        # gates rejected every candidate
+                        # and nothing in the log said
+                        # which. Every near candidate now
+                        # leaves a verdict line, and the
+                        # plane-pair match falls back
+                        # pair-normals -> recorded axis
+                        # -> centre direction.
+                        _near = math.sqrt(sum(
+                            (_nc[i] - _O[i]) ** 2
+                            for i in range(3))) < 1.2
+                        _pcs = ("{0:.2f}, {1:.2f}, "
+                                "{2:.2f}").format(
+                                    _nc[0], _nc[1],
+                                    _nc[2])
+                        _mi = None
+                        _how = ""
+                        _pn = _nsp.get("pair_normals")
+                        if _pn and len(_pn) >= 2 \
+                                and _pn[0] is not None \
+                                and _pn[1] is not None:
+                            _tmp = []
+                            for _n0 in _pn:
+                                _bj = None
+                                _bd = 0.9
+                                for _j3 in range(3):
+                                    _d3 = v_dot(
+                                        _n0,
+                                        _cur[_j3][1])
+                                    if _d3 > _bd:
+                                        _bd = _d3
+                                        _bj = _j3
+                                _tmp.append(_bj)
+                            if _tmp[0] is not None \
+                                    and _tmp[1] is not None \
+                                    and _tmp[0] != _tmp[1]:
+                                _mi = _tmp
+                                _how = "配对法向"
+                        _ad2 = _nsp.get("axis_dir")
+                        if _mi is None \
+                                and _ad2 is not None:
+                            _bb2 = 0.9
+                            for _i3 in range(3):
+                                for _j3 in range(
+                                        _i3 + 1, 3):
+                                    _c3 = cross(
+                                        _cur[_i3][1],
+                                        _cur[_j3][1])
+                                    _l3 = math.sqrt(sum(
+                                        _x * _x
+                                        for _x in _c3))
+                                    if _l3 < 0.5:
+                                        continue
+                                    _c3 = [_x / _l3
+                                           for _x in _c3]
+                                    _a3 = abs(v_dot(
+                                        _ad2, _c3))
+                                    if _a3 > _bb2:
+                                        _bb2 = _a3
+                                        _mi = (_i3, _j3)
+                            if _mi is not None:
+                                _how = "轴向"
+                        if _mi is None:
+                            _dv = [_nc[i] - _O[i]
+                                   for i in range(3)]
+                            _ld = math.sqrt(sum(
+                                _x * _x for _x in _dv))
+                            if _ld > 0.05:
+                                _dv = [_x / _ld
+                                       for _x in _dv]
+                                _bb2 = 0.7
+                                for _i3 in range(3):
+                                    for _j3 in range(
+                                            _i3 + 1, 3):
+                                        _c3 = cross(
+                                            _cur[_i3][1],
+                                            _cur[_j3][1])
+                                        _l3 = math.sqrt(
+                                            sum(_x * _x
+                                                for _x
+                                                in _c3))
+                                        if _l3 < 0.5:
+                                            continue
+                                        _c3 = [
+                                            _x / _l3
+                                            for _x in _c3]
+                                        _a3 = abs(v_dot(
+                                            _c3, _dv))
+                                        if _a3 > _bb2:
+                                            _bb2 = _a3
+                                            _mi = (_i3,
+                                                   _j3)
+                            if _mi is not None:
+                                _how = "中心方向"
+                        if _mi is None:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（无匹配平面）| "
+                                    "中心 {0} R{1:.3f}"
+                                    .format(
+                                        _pcs,
+                                        float(_rr2)))
+                            continue
+                        _i2, _j2 = _mi
+                        _cr2 = cross(_cur[_i2][1],
+                                     _cur[_j2][1])
+                        _lc = math.sqrt(sum(
+                            _x * _x for _x in _cr2))
+                        if _lc < 0.5:
+                            continue
+                        _cr2 = [_x / _lc for _x in _cr2]
+                        if _ad2 is None:
+                            _ad2 = _cr2
+                        elif abs(v_dot(_ad2, _cr2)) < 0.9:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（轴向与平面交线不"
+                                    "一致）| 中心 {0}"
+                                    .format(_pcs))
+                            continue
+                        _m1 = [(1.0 if _cur[_i2][2] >= 0
+                                else -1.0)
+                               * _cur[_i2][1][i]
+                               for i in range(3)]
+                        _m2 = [(1.0 if _cur[_j2][2] >= 0
+                                else -1.0)
+                               * _cur[_j2][1][i]
+                               for i in range(3)]
+                        _A = [_On[i] + (float(_rr2) - _R)
+                              * (_m1[i] + _m2[i])
+                              for i in range(3)]
+                        _rel = [_On[i] - _A[i]
+                                for i in range(3)]
+                        _axp = v_dot(_rel, _ad2)
+                        _perp = math.sqrt(max(
+                            0.0, sum(_x * _x
+                                     for _x in _rel)
+                            - _axp * _axp))
+                        if _perp > _R + float(_rr2) + 0.05:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（轴线垂距 {0:.3f}）"
+                                    "| 中心 {1}".format(
+                                        _perp, _pcs))
+                            continue
+                        # Bound the rod's span to the
+                        # round's own extent (its centre
+                        # to the sphere, + 0.06): an
+                        # over-long rod would protect
+                        # pocket material beyond the
+                        # round's face.
+                        _sa = v_dot(_A, _ad2)
+                        _sc = v_dot(_nc, _ad2)
+                        if abs(_sc - _sa) > 1.0:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（站位距 {0:.3f}）"
+                                    "| 中心 {1}".format(
+                                        abs(_sc - _sa),
+                                        _pcs))
+                            continue
+                        _lo = min(_sa, _sc) - 0.06
+                        _hi = max(_sa, _sc) + 0.06
+                        _so = v_dot(_On, _ad2)
+                        if _so < _lo - 0.02 \
+                                or _so > _hi + 0.02:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（跨度不覆盖球心）"
+                                    "| 中心 {0}".format(
+                                        _pcs))
+                            continue
+                        _rb = [_A[i] + _ad2[i]
+                               * (_lo - _sa)
+                               for i in range(3)]
+                        _rods.append((_rb, _ad2,
+                                      float(_rr2),
+                                      _hi - _lo))
+                        if _near:
+                            lines.append(
+                                "球面精确构造：柱界候选已"
+                                "建柱（{0}）| 中心 {1}"
+                                .format(_how, _pcs))
+                    # v168: rod subtracts are NON-FATAL
+                    # and live rods are re-spanned. Field
+                    # proof (v167 log): the rod loop never
+                    # completed -- "圆角柱界完成" appears
+                    # 0 times and the reported failure is
+                    # a ROD subtract's "工具体完全在目标
+                    # 体外", not the final cut's. Two
+                    # causes: (1) a live rod's span was
+                    # anchored on AskFaceData's axis
+                    # point, whose station along the axis
+                    # is arbitrary (the offset round's
+                    # surface origin can sit at the part's
+                    # top, leaving the 0.9-long rod clear
+                    # of the pocket tool); live rods now
+                    # span 2.0 centred on the new centre's
+                    # station. (2) A rod that does not
+                    # intersect the tool protects nothing
+                    # (the spec rods' intersections are
+                    # hair-thin tangent lenses, OCC-
+                    # verified at 5.7e-05 mm3); it is now
+                    # skipped with a trace line instead of
+                    # aborting the whole cut. The final
+                    # subtract and the presence post-check
+                    # still guard the result.
+                    _rok = 0
+                    for _ri, (_ap2, _ad2, _rr2, _hh) \
+                            in enumerate(_rods):
+                        if _hh is None:
+                            _so = v_dot(
+                                [_On[i] - _ap2[i]
+                                 for i in range(3)], _ad2)
+                            _rb = [_ap2[i] + _ad2[i]
+                                   * (_so - 1.0)
+                                   for i in range(3)]
+                            _hh = 2.0
+                        else:
+                            _rb = list(_ap2)
+                        _rod, _rerr = _make_cylinder_body(
+                            work, _rb, _ad2, 2.0 * _rr2,
+                            _hh, trace=lines)
+                        if _rod is None:
+                            lines.append(
+                                "球面精确构造：柱界跳过"
+                                "（第 {0} 根创建失败：{1}）"
+                                .format(_ri + 1,
+                                        _rerr or ""))
+                            continue
+                        try:
+                            tool = subtract_body(
+                                work, tool, _rod)
+                            _rok += 1
+                        except Exception as _exc:
+                            lines.append(
+                                "球面精确构造：柱界跳过"
+                                "（第 {0} 根与工具不相交："
+                                "{1}）".format(
+                                    _ri + 1, _exc))
+                            continue
+                    lines.append(
+                        "球面精确构造：圆角柱界完成"
+                        "（成功 {0} / 共 {1} 根）".format(
+                            _rok, len(_rods)))
+            if not why:
+                # v169: face-count trace around the
+                # final subtract. The v168 field run
+                # completed every rod, the subtract
+                # raised nothing, yet the post-check
+                # found no sphere -- either the boolean
+                # feature silently did nothing (the
+                # v167 error-state lesson) or the cut
+                # carved a pocket the check cannot see.
+                # The counts distinguish the two.
+                try:
+                    _nf0 = len(tgt.GetFaces())
+                except Exception:
+                    _nf0 = -1
+                try:
+                    subtract_body(work, tgt, tool)
+                except Exception as _exc:
+                    why = "最后减法失败：{0}".format(_exc)
+                if not why:
+                    try:
+                        _nf1 = len(tgt.GetFaces())
+                    except Exception:
+                        _nf1 = -1
+                    lines.append(
+                        "球面精确构造：减法后目标面数 "
+                        "{0} → {1}".format(_nf0, _nf1))
+                    if _nf1 == _nf0:
+                        why = ("减法后面数未变，布尔可能"
+                               "未生效")
+            if not why:
+                if self._sphere_present(bodies, _On, _R):
+                    ok = True
+                else:
+                    why = "切后未检出目标球面"
+        except Exception as exc:
+            why = "{0}".format(exc)
+        if ok:
+            try:
+                sess.DeleteUndoMark(mark, "LUX sphere cut")
+            except Exception:
+                pass
+            lines.append(
+                "角部球面已由精确构造再生（球心按三相"
+                "切面重解、局部切除）| 中心 "
+                "{0:.2f}, {1:.2f}, {2:.2f}".format(
+                    _On[0], _On[1], _On[2]))
+            return True
+        try:
+            sess.UndoToMark(mark, "LUX sphere cut")
+        except Exception:
+            pass
+        try:
+            sess.DeleteUndoMark(mark, "LUX sphere cut")
+        except Exception:
+            pass
+        lines.append(
+            "球面精确构造失败（{0}），已回滚".format(why))
+        return False
+
+    def _junction_cut(self, work, bodies, rec, lines):
+        """v123, case S10: regenerate a plane chamfer-ring
+        corner patch by exact construction. The patch plane
+        is recomputed from the CURRENT neighbour planes
+        (the triple point of the two rim planes and the
+        base plane, with the original patch normal), and
+        the corner wedge is re-cut with a tight local
+        block (in-plane half extent = patch diag/2 + 0.06,
+        0.20 along the normal -- an oversized block can
+        nick a neighbouring corner, proven in the offline
+        kernel test). Every attempt runs under an undo
+        mark, verifies the block orientation before the
+        subtract and the result after it, and rolls back
+        on any mismatch."""
+        geo = rec["ring_geo"]
+        allf = []
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                allf.extend(_b.GetFaces())
+            except Exception:
+                pass
+
+        def _find_plane(tpl, ctr, win):
+            best = None
+            bd = None
+            for f in allf:
+                pl = plane_of(self.uf, f)
+                if pl is None:
+                    continue
+                if abs(sum(pl[1][i] * tpl[1][i]
+                           for i in range(3))) < 0.999:
+                    continue
+                c = face_center(self.uf, f)
+                if c is None:
+                    continue
+                d = math.sqrt(sum(
+                    (c[i] - ctr[i]) ** 2 for i in range(3)))
+                if d <= win and (bd is None or d < bd):
+                    best = pl
+                    bd = d
+            return best
+
+        rim_cur = []
+        for (_pl0, _c0) in geo["rims"]:
+            _cur = _find_plane(_pl0, _c0, 0.6)
+            if _cur is None:
+                lines.append(
+                    "精确构造：找不到当前圈倒角面，跳过")
+                return False
+            rim_cur.append(_cur)
+        base_cur = _find_plane(
+            geo["base"], rec["ring_ctr"], 1.2)
+        if base_cur is None:
+            lines.append("精确构造：找不到当前底面，跳过")
+            return False
+        v4n = _triple_point(rim_cur[0], rim_cur[1], base_cur)
+        if v4n is None:
+            lines.append(
+                "精确构造：邻面近平行，无法定交点，跳过")
+            return False
+        n_f = list(rec["ring_plane"][1])
+        shift = [v4n[i] - geo["v4"][i] for i in range(3)]
+        ctr_n = [rec["ring_ctr"][i] + shift[i]
+                 for i in range(3)]
+        # v125: ring_ctr is a bounding-box centre, which
+        # for a tilted plane patch sits OFF the patch
+        # plane (on NEW-03 by 0.0052 mm -- the v124 facet
+        # came out shifted by exactly that amount, caught
+        # by the dual-STEP diff). Anchor the cut plane on
+        # v4n itself: project ctr_n onto the plane
+        # (original normal through v4n); only the
+        # in-plane position comes from ctr_n.
+        _off = sum((ctr_n[i] - v4n[i]) * n_f[i]
+                   for i in range(3))
+        ctr_n = [ctr_n[i] - _off * n_f[i] for i in range(3)]
+        W = list(n_f)
+        if (geo["walls"][0] is not None
+                and geo["walls"][1] is not None):
+            _w0 = _find_plane(
+                geo["walls"][0], rec["ring_ctr"], 1.2)
+            _w1 = _find_plane(
+                geo["walls"][1], rec["ring_ctr"], 1.2)
+            if _w0 is not None and _w1 is not None:
+                _cb = _triple_point(_w0, _w1, base_cur)
+                if _cb is not None and sum(
+                        (_cb[i] - v4n[i]) * W[i]
+                        for i in range(3)) < 0:
+                    W = [-_x for _x in W]
+        _ax = min(range(3), key=lambda i: abs(W[i]))
+        _a = [0.0, 0.0, 0.0]
+        _a[_ax] = 1.0
+        _aw = sum(_a[i] * W[i] for i in range(3))
+        U = [_a[i] - W[i] * _aw for i in range(3)]
+        _lu = math.sqrt(sum(_x * _x for _x in U))
+        U = [_x / _lu for _x in U]
+        V = [W[1] * U[2] - W[2] * U[1],
+             W[2] * U[0] - W[0] * U[2],
+             W[0] * U[1] - W[1] * U[0]]
+        half = rec["ring_diag"] / 2.0 + 0.06
+        origin = [ctr_n[i] - U[i] * half - V[i] * half
+                  for i in range(3)]
+        cands = []
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            _bb = body_box(self.uf, _b)
+            if _bb is None:
+                continue
+            if all(_bb[i] - 0.05 <= ctr_n[i]
+                   <= _bb[i + 3] + 0.05 for i in range(3)):
+                cands.append(_b)
+        if not cands:
+            cands = [_b for _b in bodies.values()
+                     if _b is not None]
+        sess = NXOpen.Session.GetSession()
+        for tgt in cands:
+            try:
+                n_before = len(tgt.GetFaces())
+            except Exception:
+                continue
+            mark = sess.SetUndoMark(
+                NXOpen.Session.MarkVisibility.Invisible,
+                "LUX junction cut")
+            ok = False
+            why = ""
+            try:
+                blk, _berr = _make_block_body(
+                    work, origin, U, V,
+                    2.0 * half, 2.0 * half, 0.20,
+                    trace=lines)
+                if blk is None:
+                    why = _berr or "块创建失败"
+                else:
+                    _bok = False
+                    _bfs = blk.GetFaces()
+                    if len(_bfs) == 6:
+                        for _bf2 in _bfs:
+                            _bp2 = plane_of(self.uf, _bf2)
+                            if _bp2 is None:
+                                continue
+                            if abs(sum(
+                                    _bp2[1][i] * n_f[i]
+                                    for i in range(3))) < 0.999:
+                                continue
+                            if abs(sum(
+                                    (_bp2[0][i] - v4n[i])
+                                    * n_f[i]
+                                    for i in range(3))) > 0.002:
+                                continue
+                            _bok = True
+                            break
+                    if not _bok:
+                        why = "块方向验证未通过"
+                    else:
+                        subtract_body(work, tgt, blk)
+                        if len(tgt.GetFaces()) \
+                                != n_before + 1:
+                            why = "切后面数变化异常"
+                        elif not self._patch_present(
+                                bodies, rec, ctr_n):
+                            why = "切后未检出目标面"
+                        else:
+                            ok = True
+            except Exception as exc:
+                why = "{0}".format(exc)
+            if ok:
+                try:
+                    sess.DeleteUndoMark(
+                        mark, "LUX junction cut")
+                except Exception:
+                    pass
+                lines.append(
+                    "倒角圈过渡块已由精确构造再生（按当前"
+                    "邻面三交点定平面、局部切除）| 中心 "
+                    "{0:.2f}, {1:.2f}, {2:.2f}".format(
+                        ctr_n[0], ctr_n[1], ctr_n[2]))
+                return True
+            try:
+                sess.UndoToMark(mark, "LUX junction cut")
+            except Exception:
+                pass
+            try:
+                sess.DeleteUndoMark(mark, "LUX junction cut")
+            except Exception:
+                pass
+            lines.append(
+                "精确构造尝试失败（{0}），已回滚".format(why))
+        return False
+
+    def run_pipeline(self, work, sel_bodies, gap, frame,
+                     frame_lines, mode):
+        """The offset pipeline (CIRCLE / SPHERE /
+        SQUARE_NEW 方形缩放）, extracted from run_once
+        in v98. Since v99 the two square methods are
+        separate dialog modes chosen by the operator:
+        SQUARE （方形分割平移法） runs run_square_flow;
+        SQUARE_NEW runs this pipeline.
+
+        `mode` is the PIPELINE mode: "CIRCLE", "SPHERE"
+        or "SQUARE_NEW". SQUARE_NEW (the user's square
+        strategy, 2026-11-27) runs the circle machinery
+        with two changes: every round and chamfer --
+        side and top alike -- is deleted and restored
+        at its ORIGINAL size (in CIRCLE the side ones
+        scale with the walls), and the remaining faces
+        shrink by the SQUARE formula (shrink_amount).
+        Returns (lines, total_ok, total_fail, check_head,
+        faces)."""
+
+        # v180: Optimize Face front pass (CIRCLE only --
+        # square is verified stable and stays untouched).
+        # v184 (case C23): DISABLED after the v183 field
+        # run. The pass itself now works (journal form),
+        # but on PM241249-B05 solid 2 it restructured the
+        # end stations -- two transition faces became NEW
+        # sphere specs and a dozen micro faces merged --
+        # and the claim arbitration (tuned on the raw
+        # structure since v176) mis-dealt the end rounds'
+        # edges: both end Y-rounds lost every claim, the
+        # web never restored (28 faces vs 61). The v182
+        # run WITHOUT the pass classified exactly (26/30
+        # via the B-surface fits) and the tangent restore
+        # completed whole. The fits path is the proven
+        # one; the helper stays in the file, unused, for
+        # a future shape class that is registered for it.
+        if mode == "CIRCLE" and frame_lines is not None:
+            frame_lines.append(
+                "优化面（前置）：已停用（v184，案例 "
+                "C23），按原实体分类")
+        # v194 (case S15): SQUARE_NEW enables the
+        # front pass. Root cause of the NEW-FX left
+        # tooth, isolated by the user's split test
+        # (2026-12-04 04:35: the teeth run separately,
+        # one passes, one still fails -- the v193
+        # mirror repair only borrowed the twin's
+        # claim): the rim segments are UF type-23
+        # blend faces, not analytic cylinders -- no
+        # AskFaceData axis (claim-gate coverage 0/6),
+        # patch-form specs, and one segment's corner
+        # claim went to a slanted plane's diagonal
+        # edge. Optimize Face converts such faces
+        # back to analytic cylinders BEFORE
+        # classification, so the segments classify
+        # and claim as ordinary rounds. The pass
+        # keeps its v180 guards (undo-wrapped,
+        # extents/face-count verified, rollback on
+        # anomaly); CIRCLE stays disabled (C23).
+        if mode == "SQUARE_NEW":
+            for _sb in sel_bodies:
+                _optimize_front_pass(
+                    work, self.uf, _sb, frame,
+                    frame_lines)
+
+        # The offset pipeline works on faces: derive every
+        # face of the selected bodies.
+        faces = []
+        for b in sel_bodies:
+            try:
+                faces.extend(list(b.GetFaces()))
+            except Exception:
+                pass
+
+        # Index every face of every involved body (for adjacency).
+        face_by_tag = {}
+        bodies = {}
+        for face in faces:
+            try:
+                fbody = face.GetBody()
+            except Exception:
+                fbody = None
+            bk = fbody.Tag if fbody is not None else 0
+            bodies[bk] = fbody
+        for b in sel_bodies:
+            bodies[b.Tag] = b
+        for bk in bodies:
+            fbody = bodies[bk]
+            if fbody is None:
+                continue
+            try:
+                for bf in fbody.GetFaces():
+                    face_by_tag[bf.Tag] = bf
+            except Exception:
+                pass
+        for face in faces:
+            face_by_tag[face.Tag] = face
+
+        def _round_is_side(_face, _axis_g):
+            # v171 (user design, 2026-12-03, step 1): a
+            # round is a SIDE round iff it does not REST
+            # on a Z-perpendicular plane. Resting means
+            # one of the faces it blends between is a
+            # horizontal plane (top / bottom / step --
+            # steps count as bottom): the shared edge
+            # then runs ALONG the round, so its midpoint
+            # projects onto the middle half of the
+            # round's axis extent. A horizontal plane
+            # that merely CAPS the round's end (a
+            # vertical round's bottom arc) projects to
+            # the end quarter and does not count -- the
+            # offline check on NEW-04 caught exactly
+            # this: the vertical corner round shares an
+            # edge with the bottom plane yet is a side
+            # round (field-proven offset, R0.10 -> 0.07).
+            if _axis_g is None:
+                return False
+            _al = math.sqrt(sum(c * c for c in _axis_g))
+            if _al < 1e-9:
+                return False
+            _ax = [c / _al for c in _axis_g]
+            _fb = face_box(self.uf, _face)
+            if _fb is None:
+                return False
+            _prs = []
+            for _cx in (_fb[0], _fb[3]):
+                for _cy in (_fb[1], _fb[4]):
+                    for _cz in (_fb[2], _fb[5]):
+                        _prs.append(_cx * _ax[0]
+                                    + _cy * _ax[1]
+                                    + _cz * _ax[2])
+            _lo = min(_prs)
+            _hi = max(_prs)
+            _span = _hi - _lo
+            if _span < 1e-6:
+                return False
+            try:
+                _edges = _face.GetEdges()
+            except Exception:
+                return False
+            for _e in _edges:
+                _mid = edge_
