@@ -1,0 +1,592 @@
+r_boxes = []
+            for rec in todo:
+                if rec.get("plane_pt") is None:
+                    continue
+                n = rec["n"]
+                pt = rec["plane_pt"]
+                best = None
+                best_box = None
+                for (bn, bp, bbox) in cands:
+                    dot = (n[0] * bn[0] + n[1] * bn[1]
+                           + n[2] * bn[2])
+                    if dot < 0.999:
+                        continue
+                    meas = ((pt[0] - bp[0]) * n[0]
+                            + (pt[1] - bp[1]) * n[1]
+                            + (pt[2] - bp[2]) * n[2])
+                    if (best is None or abs(meas - rec["d"])
+                            < abs(best - rec["d"])):
+                        best = meas
+                        best_box = bbox
+                if best is None:
+                    rkey = (round(rec["d"], 3), None)
+                else:
+                    rkey = (round(rec["d"], 3), round(best, 3))
+                    if best_box is not None:
+                        after_boxes.append(best_box)
+                results[rkey] = results.get(rkey, 0) + 1
+            lines.append("--- 火花位核对 ---")
+            for rkey in sorted(results.keys(),
+                               key=lambda k: -k[0]):
+                dexp, meas = rkey
+                if meas is None:
+                    lines.append(
+                        "核对 偏置 {0:.3f} | {1} 个面 | "
+                        "找不到对应面，请人工检查".format(
+                            dexp, results[rkey]))
+                else:
+                    flag = ("合格" if abs(meas - dexp) <= 0.002
+                            else "对不上，请人工检查")
+                    lines.append(
+                        "核对 偏置 {0:.3f} | {1} 个面 | "
+                        "实测 {2:.3f} | {3}".format(
+                            dexp, results[rkey], meas, flag))
+            # v92: report the achieved gap from the bodies'
+            # whole-body kernel-box extents (ext_before was
+            # captured before Phase 1). The plane-box union
+            # further down is kept only as a fallback.
+            ext_after = None
+            try:
+                _bbs = []
+                for _bk in bodies:
+                    if bodies[_bk] is None:
+                        continue
+                    try:
+                        _bb = body_ext_local(self.uf,
+                                             bodies[_bk], frame)
+                    except Exception:
+                        _bb = None
+                    if _bb is not None:
+                        _bbs.append(_bb)
+                if _bbs:
+                    ext_after = [min(b[0] for b in _bbs),
+                                 min(b[1] for b in _bbs),
+                                 min(b[2] for b in _bbs),
+                                 max(b[3] for b in _bbs),
+                                 max(b[4] for b in _bbs),
+                                 max(b[5] for b in _bbs)]
+            except Exception:
+                ext_after = None
+            # v93: per axis, prefer the plane measurement
+            # (exact positions of the planes parallel to the
+            # axis) -- but only when those planes ARE the
+            # body's boundary on that axis (their before-run
+            # extremes coincide with the kernel-box extremes);
+            # interior walls (a slot's end faces) must never
+            # pose as the boundary. Otherwise use the
+            # kernel-box extents for that axis. The plane-box
+            # union further down remains as the last fallback.
+            planes_after = None
+            try:
+                planes_after = axis_planes_ext(
+                    self.uf, list(bodies.values()), frame)
+            except Exception:
+                planes_after = None
+            check_head = None
+            side = [None, None, None]
+            src = [None, None, None]
+            rejected = []
+            for i in range(3):
+                if (planes_before is not None
+                        and planes_after is not None
+                        and planes_before[i] is not None
+                        and planes_after[i] is not None
+                        and ext_before is not None
+                        and abs(planes_before[i][0]
+                                - ext_before[i]) <= 0.15
+                        and abs(planes_before[i][1]
+                                - ext_before[i + 3]) <= 0.15):
+                    side[i] = ((planes_after[i][0]
+                                - planes_before[i][0])
+                               + (planes_before[i][1]
+                                  - planes_after[i][1])) / 2.0
+                    src[i] = "平面"
+                elif (ext_before is not None
+                        and ext_after is not None):
+                    side[i] = ((ext_after[i] - ext_before[i])
+                               + (ext_before[i + 3]
+                                  - ext_after[i + 3])) / 2.0
+                    src[i] = "包围盒"
+                    if (planes_before is not None
+                            and planes_before[i] is not None):
+                        rejected.append(i)
+            if (side[0] is not None and side[1] is not None
+                    and side[2] is not None):
+                check_head = (
+                    "实测单边火花位：X {0} | "
+                    "Y {1} | Z {2}（设定火花位 {3}）"
+                    .format(meas_disp(side[0]),
+                            meas_disp(side[1]),
+                            meas_disp(side[2]),
+                            gap_disp(gap)))
+                lines.append(check_head)
+                # v94: state the measurement source per axis,
+                # and leave the rejected plane/box numbers in
+                # the log when planes fail the boundary check
+                # (v93's 0.05 check could be failed by the
+                # box's own looseness, silently).
+                lines.append(
+                    "实测口径：X {0} | Y {1} | Z {2}".format(
+                        src[0], src[1], src[2]))
+                for i in rejected:
+                    lines.append(
+                        "注：{0} 向平面未过边界校验"
+                        "（平面 {1:.3f}..{2:.3f}，"
+                        "包围盒 {3:.3f}..{4:.3f}），"
+                        "该轴用包围盒".format(
+                            "XYZ"[i],
+                            planes_before[i][0],
+                            planes_before[i][1],
+                            ext_before[i], ext_before[i + 3]))
+            if check_head is None:
+                boxes0 = [rec["box0"] for rec in todo
+                          if rec.get("box0") is not None]
+                if boxes0 and after_boxes:
+                    def _union(bs):
+                        # Union in the LOCAL frame (v81): the
+                        # reported X/Y/Z are the electrode's own
+                        # axes, not the file's global axes.
+                        lbs = [box_local(frame, b) for b in bs]
+                        return ([min(b[0] for b in lbs),
+                                 min(b[1] for b in lbs),
+                                 min(b[2] for b in lbs)],
+                                [max(b[3] for b in lbs),
+                                 max(b[4] for b in lbs),
+                                 max(b[5] for b in lbs)])
+                    mn0, mx0 = _union(boxes0)
+                    mn1, mx1 = _union(after_boxes)
+                    side = [((mn1[i] - mn0[i])
+                             + (mx0[i] - mx1[i])) / 2.0
+                            for i in range(3)]
+                    check_head = (
+                        "实测单边火花位：X {0} | "
+                        "Y {1} | Z {2}（设定火花位 {3}）"
+                        .format(meas_disp(side[0]),
+                                meas_disp(side[1]),
+                                meas_disp(side[2]),
+                                gap_disp(gap)))
+                    lines.append(check_head)
+                    lines.append(
+                        "注：实体极值读取失败，"
+                        "以上实测为包围盒估算")
+        except Exception as exc:
+            lines.append(
+                "火花位核对失败：{0}".format(exc))
+
+        # ---- Final step: remove parameters, leaving a clean
+        # unparameterized solid (user request, 2026-11-18).
+        # v160 (user decision 2026-12-01 18:01): remove
+        # whenever a result body exists, EVEN with failures
+        # -- without removal he cannot export the STP for
+        # verification. Failures stay listed above as usual.
+        # v162: the v161 field run's finish removal failed
+        # with "未选择工具实体" (the user's manual removal
+        # on the result failed the same way) while both
+        # mid-pipeline removals -- one builder, all bodies
+        # -- committed fine, and his Part Navigator shows
+        # no errored feature. Log a body census + the
+        # feature tree for diagnosis, try the mid-proven
+        # one-builder pattern first, then per-body.
+        if total_ok > 0:
+            # v166: sweep (update + name + delete) any
+            # error-state features before removing --
+            # they block the removal (v165 evidence).
+            sweep_errored_features(self.session, work,
+                                   lines, "收尾")
+            try:
+                _census = []
+                for _wb in work.Bodies:
+                    try:
+                        _census.append(len(_wb.GetFaces()))
+                    except Exception:
+                        _census.append(-1)
+                lines.append(
+                    "收尾实体普查：共 {0} 个实体，面数 {1}"
+                    .format(len(_census), _census))
+                _bd = []
+                for _bk in bodies:
+                    _bb2 = bodies[_bk]
+                    try:
+                        _bd.append(
+                            "{0}:{1}".format(
+                                _bk,
+                                len(_bb2.GetFaces())
+                                if _bb2 is not None else -1))
+                    except Exception:
+                        _bd.append("{0}:?".format(_bk))
+                lines.append(
+                    "收尾目标实体：{0}".format(", ".join(_bd)))
+                lines.append(
+                    "布尔路径：经典 {0} 次，收集器 {1} 次"
+                    .format(_BOOL_PATHS[0], _BOOL_PATHS[1]))
+                if _CHAMFER_METHOD_FALLBACKS[0]:
+                    lines.append(
+                        "倒角构建法设置回退 {0} 次（构建器"
+                        "沿用默认 Method）".format(
+                            _CHAMFER_METHOD_FALLBACKS[0]))
+            except Exception:
+                pass
+            # v182: sweep leaked tool bodies before the
+            # finish removal (keep = pre-run snapshot +
+            # this run's result bodies).
+            _keep = set(self._body_snapshot or ())
+            for _bb3 in bodies.values():
+                try:
+                    if _bb3 is not None:
+                        _keep.add(_bb3.Tag)
+                except Exception:
+                    pass
+            _sweep_stray_bodies(self.session, work,
+                                _keep if
+                                self._body_snapshot
+                                is not None else None,
+                                lines)
+            try:
+                _fnames = []
+                for _ft in work.Features:
+                    try:
+                        _fnames.append(
+                            type(_ft).__name__)
+                    except Exception:
+                        pass
+                lines.append(
+                    "特征树（末 30 个）：{0}".format(
+                        ", ".join(_fnames[-30:])))
+            except Exception:
+                pass
+            _flist = [bodies[bk] for bk in bodies
+                      if bodies[bk] is not None]
+            _removed = False
+            if _flist:
+                try:
+                    remove_parameters(work, _flist)
+                    _removed = True
+                    lines.append(
+                        "已移除参数：实体已变为无参数实体")
+                except Exception as exc:
+                    lines.append(
+                        "整体移除参数未执行（{0}），改逐个试"
+                        .format(exc))
+            if not _removed:
+                for fbody in _flist:
+                    rb = None
+                    try:
+                        rb = work.Features \
+                            .CreateRemoveParametersBuilder()
+                        rb.Objects.Add(fbody)
+                        rb.Commit()
+                        _removed = True
+                        lines.append(
+                            "已移除参数：实体已变为无参数实体")
+                    except Exception as exc:
+                        lines.append(
+                            "移除参数未执行（{0}）".format(exc))
+                    finally:
+                        if rb is not None:
+                            try:
+                                rb.Destroy()
+                            except Exception:
+                                pass
+            if total_fail > 0 and _removed:
+                lines.append(
+                    "注：本轮有 {0} 个失败项（见上方清单），"
+                    "参数已按设定照常移除".format(total_fail))
+        return lines, total_ok, total_fail, check_head, faces
+
+
+    def run_once(self):
+        # v158: never let an exception escape to the
+        # Block Styler callback -- NX answers that with
+        # a content-free "unhandled exception" popup
+        # (field photo 2026-12-01 17:41, v157 circle
+        # run) and the run leaves no trace anywhere.
+        # Capture the traceback into the case log --
+        # the file already used for diagnosis -- and
+        # show its tail in a message box instead.
+        try:
+            return self._run_once_impl()
+        except Exception:
+            # v181: a crashed run must not leave the
+            # graphics display frozen.
+            try:
+                _display_on(self.uf)
+            except Exception:
+                pass
+            try:
+                import traceback as _tb158
+                _exc_txt = _tb158.format_exc()
+            except Exception:
+                _exc_txt = "traceback unavailable"
+            try:
+                import time as _time158
+                _blk = ["", "===== {0} | v158 "
+                        "unhandled exception ====="
+                        .format(_time158.strftime(
+                            "%Y-%m-%d %H:%M:%S")),
+                        _exc_txt]
+                _txt = "\n".join(_blk) + "\n"
+                for _cand in (
+                        r"D:\LuxTools\lux_spark_gap_case_log.txt",
+                        os.path.join(
+                            os.path.dirname(
+                                os.path.abspath(
+                                    __file__)),
+                            "lux_spark_gap_case_log.txt")):
+                    try:
+                        with open(
+                                _cand, "a",
+                                encoding="utf-8") as _f:
+                            _f.write(_txt)
+                        break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            try:
+                _tail = "\n".join(
+                    _exc_txt.rstrip().splitlines()[-4:])
+                self.ui.NXMessageBox.Show(
+                    "Lux 火花位",
+                    NXOpen.NXMessageBox.DialogType.Error,
+                    "运行中出现未处理异常，已记录到运行"
+                    "档案（lux_spark_gap_case_log.txt）"
+                    "：\n" + _tail)
+            except Exception:
+                pass
+            return 0
+
+    def _run_once_impl(self):
+        _cond_src = _load_conditions()
+        if self._want_listing():
+            self._open_listing()
+        if _cond_src:
+            self.log("条件库已加载：{0}".format(_cond_src))
+        sel_bodies = []
+        try:
+            objs = self.face_block.GetSelectedObjects()
+        except Exception:
+            objs = []
+        for obj in objs or []:
+            if isinstance(obj, NXOpen.Body):
+                sel_bodies.append(obj)
+        try:
+            mode_idx = int(self.mode_block.GetProperties()
+                           .GetEnum("Value"))
+        except Exception:
+            mode_idx = 0
+        if mode_idx < 0 or mode_idx > 3:
+            mode_idx = 0
+        mode = MODE_NAMES[mode_idx]
+        # The spark gap must be entered as a negative
+        # shrink value (-0.05); a positive entry pops an
+        # error and aborts the run (user, 2026-11-19).
+        raw_gap = float(self.gap_block.Value)
+        if raw_gap > 0:
+            self.ui.NXMessageBox.Show(
+                "Lux 火花位",
+                NXOpen.NXMessageBox.DialogType.Error,
+                "火花位为负数，请重新输入")
+            # Non-zero return: Block Styler treats the
+            # Apply/OK as failed and keeps the dialog open,
+            # so the operator can re-enter the value
+            # (user, 2026-11-19).
+            return 1
+        gap = abs(raw_gap)
+        if not sel_bodies:
+            self.ui.NXMessageBox.Show(
+                "Lux 火花位",
+                NXOpen.NXMessageBox.DialogType.Warning,
+                "没有选中实体：请点选要放火花位的电极实体。")
+            return 0
+
+        spec = {"cu": None, "cv": None, "z": None}
+        spec_lines = []
+        spec_tags = []
+        picks = []
+        if mode in ("SQUARE", "SQUARE_NEW", "CIRCLE"):
+            picks = self.read_centre_picks()
+            spec_tags = [pk["tag"] for pk in picks
+                         if pk.get("tag") is not None]
+        key = (tuple(sorted(b.Tag for b in sel_bodies)), mode,
+               round(gap, 4), tuple(sorted(spec_tags)))
+        if key == self._last_key:
+            return 0  # Apply + OK pressed for the same run
+
+        work = self.session.Parts.Work
+        if work is None:
+            return 0
+        self.session.SetUndoMark(NXOpen.Session.MarkVisibility.Visible,
+                                 "LUX Spark Gap")
+        # v181: freeze the screen for the whole run;
+        # restored on every exit path (both returns
+        # below and run_once's exception handler).
+        self._disp_frozen = _display_off(self.uf)
+        # v183: run timer (user: "计算时间太长，给我
+        # 优化到三秒") -- the header reports the total.
+        import time as _time183
+        self._t_run0 = _time183.time()
+        # v182: remember the pre-run body set; the
+        # flows sweep any NEW non-result solid body at
+        # their finish (leaked tool bodies).
+        try:
+            self._body_snapshot = set(
+                _b.Tag for _b in work.Bodies)
+        except Exception:
+            self._body_snapshot = None
+        # v88 self-heal: if a previous run died before
+        # restoring its temporary WCS, clean it up now.
+        _old_tw = getattr(self, "_tw", None)
+        if _old_tw is not None and _old_tw.active:
+            _old_tw.stop(work, self.uf)
+        self._tw = None
+
+        # v81: fix this run's local frame (the Z
+        # direction). SPHERE is direction-free and keeps
+        # the identity frame.
+        frame = IDENT_FRAME
+        frame_lines = []
+        if mode in ("SQUARE", "SQUARE_NEW", "CIRCLE"):
+            frame = self.determine_frame(work, picks,
+                                          frame_lines)
+
+        # v88: CIRCLE and 方形缩放 run under the temporary
+        # WCS (方形分割平移法 starts its own inside
+        # run_square_flow); restored at the run's tail.
+        if mode in ("CIRCLE", "SQUARE_NEW"):
+            _tw = TempWcs()
+            _org = None
+            if picks and picks[0].get("point") is not None:
+                _org = picks[0]["point"]
+            _tw.start(work, self.uf, frame, _org,
+                      frame_lines)
+            self._tw = _tw
+
+        # v99 dispatch: the operator picks the method
+        # in the dialog -- the two square methods are
+        # separate entries now (user, 2026-11-27), each
+        # running purely its own construction, with no
+        # automatic cross-method fallback. SQUARE
+        # （方形分割平移法） works on the body directly
+        # (split + translate + unite); SQUARE_NEW
+        # （方形缩放）, CIRCLE and SPHERE run the offset
+        # pipeline.
+        if mode == "SQUARE":
+            spec, _st = self.build_square_spec(
+                picks, frame, spec_lines)
+            self.run_square_flow(
+                work, [], gap, spec,
+                frame_lines + spec_lines, sel_bodies, frame)
+            _display_on(self.uf)
+            self._last_key = key
+            return 0
+        lines, total_ok, total_fail, check_head, \
+            faces = self.run_pipeline(
+                work, sel_bodies, gap, frame,
+                frame_lines, mode)
+
+        if getattr(self, "_tw", None) is not None:
+            _ok, _msgs = self._tw.stop(work, self.uf)
+            lines.extend(_msgs)
+            self._tw = None
+            if not _ok:
+                lines.append("警告：原工作坐标恢复失败，"
+                             "请手动检查 WCS")
+        # v181: unfreeze and regenerate BEFORE the
+        # result box, so the user sees the final model
+        # first and the steps never appear.
+        _display_on(self.uf)
+        if getattr(self, "_disp_frozen", False):
+            lines.append("画面：运行中已冻结显示，"
+                         "只呈现最终图档（v182）")
+        self._last_key = key
+        try:
+            _elapsed = " | 耗时 {0:.1f} 秒".format(
+                _time183.time() - self._t_run0)
+        except Exception:
+            _elapsed = ""
+        header = ("版本 v218 | 模式 {0} | 火花位 {1} | "
+                  "选中 {2} 个面{3}".format(
+                      MODE_CN.get(mode, mode), gap_disp(gap),
+                      len(faces), _elapsed))
+        if total_fail > 0 and not self._lw_live:
+            self._open_listing()
+        if self._lw_live:
+            self.lw.WriteLine("===== Lux 火花位（对话框 v218）=====")
+            self.lw.WriteLine(header)
+            for line in lines:
+                self.lw.WriteLine(line)
+            self.lw.WriteLine("完成：成功 {0}，失败 {1}。按 Ctrl+Z "
+                              "可撤销全部。".format(
+                                  total_ok, total_fail))
+        # ---- Run archive (v76): every run appends its
+        # report lines (incl. every error signature and
+        # every auto-adaptation trigger) to the case log
+        # next to the tool, so errors met in testing are
+        # collected automatically for the case library.
+        try:
+            import time as _time
+            _blk = ["", "===== {0} | {1} =====".format(
+                _time.strftime("%Y-%m-%d %H:%M:%S"),
+                header)]
+            _blk.extend(lines)
+            _blk.append("完成：成功 {0}，失败 {1}".format(
+                total_ok, total_fail))
+            _txt = "\n".join(_blk) + "\n"
+            for _cand in (
+                    r"D:\LuxTools\lux_spark_gap_case_log.txt",
+                    os.path.join(os.path.dirname(
+                        os.path.abspath(__file__)),
+                        "lux_spark_gap_case_log.txt")):
+                try:
+                    with open(_cand, "a",
+                              encoding="utf-8") as _f:
+                        _f.write(_txt)
+                    break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if total_ok == 0 and total_fail == 0:
+            self.ui.NXMessageBox.Show(
+                "Lux 火花位",
+                NXOpen.NXMessageBox.DialogType.Warning,
+                "没有偏置任何面：火花位是 0，或者"
+                "所选面在这个模式下缩量为 0。\n"
+                "请输入数值后重试。")
+        else:
+            self.ui.NXMessageBox.Show(
+                "Lux 火花位",
+                NXOpen.NXMessageBox.DialogType.Information,
+                "{0}\n完成：成功 {1}，失败 {2}\n{3}"
+                "详情见信息窗口或运行档案。".format(
+                    header, total_ok, total_fail,
+                    (check_head + "\n") if check_head else ""))
+        return 0
+
+
+def main():
+    session = NXOpen.Session.GetSession()
+    lw = session.ListingWindow
+    dlg = None
+    try:
+        dlg = SparkGapDialog()
+        # No ListingWindow write here: in NX 10 a
+        # WriteLine pops the information window open
+        # (v79). The dialog appearing is proof enough.
+        dlg.show()
+    except Exception as exc:
+        lw.WriteLine("对话框运行失败：{0}".format(exc))
+        try:
+            NXOpen.UI.GetUI().NXMessageBox.Show(
+                "Lux 火花位",
+                NXOpen.NXMessageBox.DialogType.Error,
+                "Dialog failed to open:\n{0}".format(exc))
+        except Exception:
+            pass
+    finally:
+        if dlg is not None:
+            dlg.dispose()
+
+
+if __name__ == "__main__":
+    main()
