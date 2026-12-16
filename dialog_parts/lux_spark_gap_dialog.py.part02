@@ -1,0 +1,2441 @@
+TRIX TAG,
+        # not the values (official UF docs; corrected
+        # after the 2026-11-23 API study -- as first
+        # written it passed the value list and could only
+        # throw into path 2).
+        try:
+            _mid = uf.Csys.CreateMatrix(mat)
+            self._tag = uf.Csys.CreateTempCsys(o, _mid)
+            uf.Csys.SetWcs(self._tag)
+            self.active = True
+            lines.append("临时坐标：已建立并设为工作坐标"
+                         "（Z = 本次定 Z 向）")
+            return True
+        except Exception:
+            self._tag = None
+        # Path 2: an NXOpen temporary coordinate system.
+        try:
+            try:
+                self._old_obj = work.WCS.CoordinateSystem
+            except Exception:
+                self._old_obj = None
+            m3 = NXOpen.Matrix3x3()
+            m3.Xx, m3.Xy, m3.Xz = mat[0], mat[1], mat[2]
+            m3.Yx, m3.Yy, m3.Yz = mat[3], mat[4], mat[5]
+            m3.Zx, m3.Zy, m3.Zz = mat[6], mat[7], mat[8]
+            csys = work.CoordinateSystems \
+                .CreateCoordinateSystem(
+                    NXOpen.Point3d(o[0], o[1], o[2]),
+                    m3, True)
+            work.WCS.SetCoordinateSystem(csys)
+            self._obj = csys
+            self.active = True
+            lines.append("临时坐标：已建立并设为工作坐标"
+                         "（Z = 本次定 Z 向）")
+            return True
+        except Exception:
+            self._obj = None
+        lines.append("临时坐标：建立失败，本次按原坐标运行")
+        return False
+
+    def stop(self, work, uf):
+        """Restore the original WCS, delete the temporary
+        CSYS. Returns (restored_ok, messages)."""
+        msgs = []
+        if not self.active:
+            return True, msgs
+        restored = False
+        try:
+            if self._old_tag is not None:
+                uf.Csys.SetWcs(self._old_tag)
+                restored = True
+            elif self._old_obj is not None:
+                work.WCS.SetCoordinateSystem(self._old_obj)
+                restored = True
+        except Exception:
+            restored = False
+        deleted = False
+        try:
+            tgt = self._obj
+            if tgt is None and self._tag is not None:
+                tgt = NXOpen.Utilities.NXObjectManager.Get(
+                    self._tag)
+            if tgt is not None:
+                sess = NXOpen.Session.GetSession()
+                mark = sess.SetUndoMark(
+                    NXOpen.Session.MarkVisibility.Invisible,
+                    "LUX Temp CSYS cleanup")
+                sess.UpdateManager.AddToDeleteList([tgt])
+                sess.UpdateManager.DoUpdate(mark)
+                deleted = True
+        except Exception:
+            deleted = False
+        self.active = False
+        if restored and deleted:
+            msgs.append("临时坐标：已恢复原工作坐标，"
+                        "临时坐标已删除")
+        elif restored:
+            msgs.append("临时坐标：已恢复原工作坐标；临时"
+                        "坐标对象未能删除（临时对象不随"
+                        "文件保存，可忽略）")
+        else:
+            msgs.append("临时坐标：原工作坐标恢复失败，"
+                        "请手动检查 WCS")
+        return restored, msgs
+
+
+def move_body(work, body, dx, dy, dz):
+    """Translate a body by (dx, dy, dz) via Move Object."""
+    if abs(dx) < 1e-12 and abs(dy) < 1e-12 and abs(dz) < 1e-12:
+        return body
+    # The MoveObject builder factory lives on BaseFeatures,
+    # not on Features (NX 10 Python binding).
+    try:
+        mb = work.BaseFeatures.CreateMoveObjectBuilder(
+            NXOpen.Features.MoveObject.Null)
+    except Exception:
+        mb = work.Features.CreateMoveObjectBuilder(
+            NXOpen.Features.MoveObject.Null)
+    try:
+        try:
+            mb.MoveObjectResult = (
+                NXOpen.Features.MoveObjectBuilder
+                .MoveObjectResultOptions.MoveOriginal)
+        except Exception:
+            pass
+        mb.ObjectToMoveObject.Add(body)
+        mb.TransformMotion.Option = (
+            NXOpen.GeometricUtilities.ModlMotion
+            .Options.DeltaXyz)
+        # v179 (parameter study): pin the Delta reference
+        # explicitly. The documented default IS
+        # ReferenceWcsWorkPart (the work part's WCS --
+        # during a run, our TempWcs frame), and the whole
+        # frame design rests on it; a default this
+        # load-bearing gets set, not assumed
+        # (study/split_boolean_move_params.md).
+        try:
+            mb.TransformMotion.DeltaEnum = (
+                NXOpen.GeometricUtilities.ModlMotion
+                .Delta.ReferenceWcsWorkPart)
+        except Exception:
+            pass
+        # DeltaXc/Yc/Zc are measured in the CURRENT WCS.
+        # During a run that WCS is the temporary electrode
+        # frame (TempWcs, v88), so callers pass plain
+        # frame components -- no reading of the user's
+        # WCS, no conversion (the v84/v87 machinery is
+        # deleted, per the user's 2026-11-23 instruction
+        # to remove every self-judged coordinate).
+        mb.TransformMotion.DeltaXc.Value = float(dx)
+        mb.TransformMotion.DeltaYc.Value = float(dy)
+        mb.TransformMotion.DeltaZc.Value = float(dz)
+        mb.Commit()
+    finally:
+        try:
+            mb.Destroy()
+        except Exception:
+            pass
+    return body
+
+
+def _triple_point(pa, pb, pc):
+    """Intersection point of three planes, each given as
+    (point, unit normal); None when (near-)parallel."""
+    (a1, n1), (a2, n2), (a3, n3) = pa, pb, pc
+    d = (n1[0] * (n2[1] * n3[2] - n2[2] * n3[1])
+         - n1[1] * (n2[0] * n3[2] - n2[2] * n3[0])
+         + n1[2] * (n2[0] * n3[1] - n2[1] * n3[0]))
+    if abs(d) < 1e-9:
+        return None
+    b1 = sum(n1[i] * a1[i] for i in range(3))
+    b2 = sum(n2[i] * a2[i] for i in range(3))
+    b3 = sum(n3[i] * a3[i] for i in range(3))
+    x = (b1 * (n2[1] * n3[2] - n2[2] * n3[1])
+         - n1[1] * (b2 * n3[2] - n2[2] * b3)
+         + n1[2] * (b2 * n3[1] - n2[1] * b3)) / d
+    y = (n1[0] * (b2 * n3[2] - n2[2] * b3)
+         - b1 * (n2[0] * n3[2] - n2[2] * n3[0])
+         + n1[2] * (n2[0] * b3 - b2 * n3[0])) / d
+    z = (n1[0] * (n2[1] * b3 - b2 * n3[1])
+         - n1[1] * (n2[0] * b3 - b2 * n3[0])
+         + b1 * (n2[0] * n3[1] - n2[1] * n3[0])) / d
+    return (x, y, z)
+
+
+def subtract_body(work, target, tool):
+    """Subtract tool from target (mirrors unite_bodies)."""
+    return _boolean_body(
+        work, target, tool,
+        NXOpen.Features.Feature.BooleanType.Subtract)
+
+
+def _make_block_body(work, origin, u, v, L, W, H,
+                     trace=None):
+    """Create a standalone block body: origin corner at
+    origin, length L along u, width W along v, height H
+    along u x v. Returns (body, err): err is "" on
+    success, else "stage: message" naming the failing
+    step. The caller MUST verify the block's faces
+    before using it (the orientation call is checked,
+    never trusted). v124: the builder factory's null is
+    NXOpen.Features.Block.Null, falling back to
+    NXOpen.Features.Feature.Null (the official Python
+    example); there is no BlockFeature class -- v123
+    passed None and the factory rejected it (case log
+    2026-11-29 00:46)."""
+    bb = None
+    err = ""
+    for _nm, _mk in (
+            ("Block.Null", lambda: NXOpen.Features
+             .Block.Null),
+            ("Feature.Null", lambda: NXOpen.Features
+             .Feature.Null)):
+        try:
+            bb = work.Features.CreateBlockFeatureBuilder(
+                _mk())
+            break
+        except Exception as exc:
+            err = "建块工厂({0}): {1}".format(_nm, exc)
+            bb = None
+    if bb is None:
+        return None, err
+    # v179 (parameter study): pin the block's boolean
+    # option to Create. The other three primitive
+    # helpers (cylinder/sphere/cone) already set
+    # BooleanOption.Type = Create explicitly; this one
+    # silently rode the (documented) default -- the
+    # only unpinned primitive left
+    # (study/primitive_builders_params.md).
+    try:
+        bb.BooleanOption.Type = (
+            NXOpen.GeometricUtilities.BooleanOperation
+            .BooleanType.Create)
+    except Exception as exc:
+        if trace is not None:
+            trace.append(
+                "精确构造：建块 BooleanOption 锁定失败"
+                "（{0}）".format(exc))
+    if _nm != "Block.Null" and trace is not None:
+        trace.append(
+            "精确构造：建块改用 {0} 创建构建器".format(_nm))
+    bod = None
+    try:
+        try:
+            bb.Type = NXOpen.Features.BlockFeatureBuilder.\
+                Types.OriginAndEdgeLengths
+        except Exception:
+            try:
+                bb.Type = NXOpen.Features.\
+                    BlockFeatureBuilder.\
+                    BlockFeatureBuilderTypes.\
+                    OriginAndEdgeLengths
+            except Exception:
+                pass
+        bb.SetOriginAndLengths(
+            NXOpen.Point3d(origin[0], origin[1], origin[2]),
+            "{0:.10g}".format(L), "{0:.10g}".format(W),
+            "{0:.10g}".format(H))
+        bb.SetOrientation(
+            NXOpen.Vector3d(u[0], u[1], u[2]),
+            NXOpen.Vector3d(v[0], v[1], v[2]))
+        feat = bb.CommitFeature()
+        try:
+            _bs = feat.GetBodies()
+            if _bs:
+                bod = _bs[0]
+        except Exception:
+            bod = None
+        if bod is None:
+            err = "建块：提交后取不到块体"
+    except Exception as exc:
+        err = "建块参数/提交: {0}".format(exc)
+        bod = None
+    finally:
+        try:
+            bb.Destroy()
+        except Exception:
+            pass
+    return bod, err
+
+
+def _make_cone_body(work, base_pt, axis_dir, d_base, d_top,
+                    height, trace=None):
+    """Create a standalone cone frustum body: base circle
+    centred at base_pt (diameter d_base), extending
+    `height` along axis_dir to the top circle (diameter
+    d_top). Returns (body, err) like _make_block_body.
+    v141, case S14: the tool solid for the coaxial-cone
+    exact construction. API per the official NXOpen
+    Python reference (ConeBuilder: Type
+    DiametersAndHeight is the default; BaseDiameter /
+    TopDiameter / Height are expressions set through
+    RightHandSide; Axis is an NXOpen.Axis from
+    AxisCollection.CreateAxis(point, direction,
+    WithinModeling); BooleanOption Create per the NXOpen
+    Getting Started guide). The caller MUST verify the
+    frustum's cone face before using it (axis line, half
+    angle, radius at a known axial position) -- the
+    builder calls are checked, never trusted."""
+    cb = None
+    err = ""
+    for _nm, _mk in (
+            ("Cone.Null", lambda: NXOpen.Features
+             .Cone.Null),
+            ("Feature.Null", lambda: NXOpen.Features
+             .Feature.Null),
+            ("None", lambda: None)):
+        try:
+            cb = work.Features.CreateConeBuilder(_mk())
+            break
+        except Exception as exc:
+            err = "建圆锥工厂({0}): {1}".format(_nm, exc)
+            cb = None
+    if cb is None:
+        return None, err
+    if _nm != "Cone.Null" and trace is not None:
+        trace.append(
+            "精确构造：建圆锥改用 {0} 创建构建器".format(
+                _nm))
+    bod = None
+    try:
+        try:
+            cb.Type = NXOpen.Features.ConeBuilder.Types.\
+                DiametersAndHeight
+        except Exception:
+            pass
+        try:
+            cb.BooleanOption.Type = (
+                NXOpen.GeometricUtilities.BooleanOperation
+                .BooleanType.Create)
+        except Exception:
+            pass
+        ax = work.Axes.CreateAxis(
+            NXOpen.Point3d(base_pt[0], base_pt[1],
+                           base_pt[2]),
+            NXOpen.Vector3d(axis_dir[0], axis_dir[1],
+                            axis_dir[2]),
+            NXOpen.SmartObject.UpdateOption.WithinModeling)
+        cb.Axis = ax
+        cb.BaseDiameter.RightHandSide = \
+            "{0:.10g}".format(d_base)
+        cb.TopDiameter.RightHandSide = \
+            "{0:.10g}".format(d_top)
+        cb.Height.RightHandSide = "{0:.10g}".format(height)
+        feat = cb.CommitFeature()
+        try:
+            _bs = feat.GetBodies()
+            if _bs:
+                bod = _bs[0]
+        except Exception:
+            bod = None
+        if bod is None:
+            err = "建圆锥：提交后取不到锥体"
+    except Exception as exc:
+        err = "建圆锥参数/提交: {0}".format(exc)
+        bod = None
+    finally:
+        try:
+            cb.Destroy()
+        except Exception:
+            pass
+    return bod, err
+
+
+def _make_cylinder_body(work, base_pt, axis_dir, diameter,
+                        height, trace=None):
+    """Create a standalone cylinder body: base circle
+    centred at base_pt (given diameter), extending
+    `height` along axis_dir. Returns (body, err) like
+    _make_block_body. v154, case C13: the rod solids
+    for the exact constructions. NX's ConeBuilder
+    REJECTS equal base/top diameters ("锥体底面直径与
+    顶面直径不能相等", v153 field run), so a cylinder
+    cannot be faked with _make_cone_body; the official
+    route is CylinderBuilder (FeatureCollection
+    .CreateCylinderBuilder; Type AxisDiameterAndHeight;
+    Axis is an NXOpen.Axis from AxisCollection
+    .CreateAxis(point, direction, WithinModeling);
+    Diameter / Height are expressions set through
+    RightHandSide; BooleanOption Create) -- pattern
+    verified against the Siemens community journal
+    examples and mirroring _make_cone_body's idioms.
+    The caller MUST verify the body before using it."""
+    cb = None
+    err = ""
+    for _nm, _mk in (
+            ("Cylinder.Null", lambda: NXOpen.Features
+             .Cylinder.Null),
+            ("Feature.Null", lambda: NXOpen.Features
+             .Feature.Null),
+            ("None", lambda: None)):
+        try:
+            cb = work.Features.CreateCylinderBuilder(_mk())
+            break
+        except Exception as exc:
+            err = "建圆柱工厂({0}): {1}".format(_nm, exc)
+            cb = None
+    if cb is None:
+        return None, err
+    if _nm != "Cylinder.Null" and trace is not None:
+        trace.append(
+            "精确构造：建圆柱改用 {0} 创建构建器".format(
+                _nm))
+    bod = None
+    try:
+        try:
+            cb.Type = NXOpen.Features.CylinderBuilder.Types.\
+                AxisDiameterAndHeight
+        except Exception:
+            pass
+        try:
+            cb.BooleanOption.Type = (
+                NXOpen.GeometricUtilities.BooleanOperation
+                .BooleanType.Create)
+        except Exception:
+            pass
+        ax = work.Axes.CreateAxis(
+            NXOpen.Point3d(base_pt[0], base_pt[1],
+                           base_pt[2]),
+            NXOpen.Vector3d(axis_dir[0], axis_dir[1],
+                            axis_dir[2]),
+            NXOpen.SmartObject.UpdateOption.WithinModeling)
+        cb.Axis = ax
+        cb.Diameter.RightHandSide = \
+            "{0:.10g}".format(diameter)
+        cb.Height.RightHandSide = "{0:.10g}".format(height)
+        feat = cb.CommitFeature()
+        try:
+            _bs = feat.GetBodies()
+            if _bs:
+                bod = _bs[0]
+        except Exception:
+            bod = None
+        if bod is None:
+            err = "建圆柱：提交后取不到柱体"
+    except Exception as exc:
+        err = "建圆柱参数/提交: {0}".format(exc)
+        bod = None
+    finally:
+        try:
+            cb.Destroy()
+        except Exception:
+            pass
+    return bod, err
+
+
+def _make_sphere_body(work, ctr, radius, trace=None):
+    """Create a standalone ball body: centre ctr, given
+    radius. Returns (body, err) like _make_block_body.
+    v148, case C13: the tool solid for the ball-corner
+    exact construction. API per the official NXOpen
+    Python reference (SphereBuilder: created by
+    FeatureCollection.CreateSphereBuilder; Type
+    CenterPointAndDiameter; CenterPoint is an
+    NXOpen.Point from PointCollection.CreatePoint;
+    Diameter is an expression set through
+    RightHandSide; BooleanOption Create per the
+    NXOpen Getting Started guide). The caller MUST
+    verify the ball before using it."""
+    sb = None
+    err = ""
+    for _nm, _mk in (
+            ("Sphere.Null", lambda: NXOpen.Features
+             .Sphere.Null),
+            ("Feature.Null", lambda: NXOpen.Features
+             .Feature.Null),
+            ("None", lambda: None)):
+        try:
+            sb = work.Features.CreateSphereBuilder(_mk())
+            break
+        except Exception as exc:
+            err = "建球工厂({0}): {1}".format(_nm, exc)
+            sb = None
+    if sb is None:
+        return None, err
+    if _nm != "Sphere.Null" and trace is not None:
+        trace.append(
+            "精确构造：建球改用 {0} 创建构建器".format(
+                _nm))
+    bod = None
+    try:
+        try:
+            sb.Type = NXOpen.Features.SphereBuilder.Types.\
+                CenterPointAndDiameter
+        except Exception:
+            pass
+        try:
+            sb.BooleanOption.Type = (
+                NXOpen.GeometricUtilities.BooleanOperation
+                .BooleanType.Create)
+        except Exception:
+            pass
+        _pt = work.Points.CreatePoint(
+            NXOpen.Point3d(ctr[0], ctr[1], ctr[2]))
+        sb.CenterPoint = _pt
+        sb.Diameter.RightHandSide = \
+            "{0:.10g}".format(2.0 * radius)
+        feat = sb.CommitFeature()
+        try:
+            _bs = feat.GetBodies()
+            if _bs:
+                bod = _bs[0]
+        except Exception:
+            bod = None
+        if bod is None:
+            err = "建球：提交后取不到球体"
+    except Exception as exc:
+        err = "建球参数/提交: {0}".format(exc)
+        bod = None
+    finally:
+        try:
+            sb.Destroy()
+        except Exception:
+            pass
+    return bod, err
+
+
+def unite_bodies(work, target, tool):
+    """Unite tool into target; the result is the target body."""
+    return _boolean_body(
+        work, target, tool,
+        NXOpen.Features.Feature.BooleanType.Unite)
+
+
+def translate_pass(uf, work, body, axis, centre, gap, lines,
+                   axis_name):
+    """One centre-split pass along an axis (0=X, 1=Y): split the
+    body at the centre plane, move each half toward the centre
+    by the gap, unite. A body lying entirely on one side just
+    translates toward the centre."""
+    bb = body_box(uf, body)
+    lo = bb[axis]
+    hi = bb[axis + 3]
+    d = [0.0, 0.0, 0.0]
+    if hi <= centre + 1e-9:
+        d[axis] = gap
+        move_body(work, body, d[0], d[1], d[2])
+        lines.append("{0} 方向：整体向中心平移 {1:.3f}".format(
+            axis_name, gap))
+        return body
+    if lo >= centre - 1e-9:
+        d[axis] = -gap
+        move_body(work, body, d[0], d[1], d[2])
+        lines.append("{0} 方向：整体向中心平移 {1:.3f}".format(
+            axis_name, gap))
+        return body
+    origin = [0.0, 0.0, 0.0]
+    normal = [0.0, 0.0, 0.0]
+    origin[axis] = centre
+    for k in range(3):
+        if k != axis:
+            origin[k] = (bb[k] + bb[k + 3]) / 2.0
+    normal[axis] = 1.0
+    pieces = split_body_by_plane(work, body, origin, normal)
+    low = None
+    high = None
+    for pc in pieces:
+        c = box_centre(body_box(uf, pc))
+        if c[axis] < centre:
+            low = pc
+        else:
+            high = pc
+    if low is None or high is None:
+        raise Exception("{0} 方向分割后无法区分两侧".format(
+            axis_name))
+    d[axis] = gap
+    move_body(work, low, d[0], d[1], d[2])
+    d[axis] = -gap
+    move_body(work, high, d[0], d[1], d[2])
+    lines.append("{0} 方向：分割后两侧向中心各平移 {1:.3f}".format(
+        axis_name, gap))
+    return unite_bodies(work, low, high)
+
+
+def face_outline_centre(uf, face, frame=IDENT_FRAME):
+    """Centre of a picked centre face with the face's own
+    outer-profile features REMOVED (user, 2026-11-19):
+    take the selected face as the centre basis, subtract
+    each outer feature's size (a corner C chamfer, a
+    round) from the face's extent on the side it touches,
+    on BOTH axes, then recompute the centre from the
+    reduced extent. (v32 corrected only the long axis and
+    left the other at the raw face centre -- still wrong,
+    per the user.) A feature edge is an outline edge that
+    runs diagonally in plan (both X and Y extents > 0.05).
+    Falls back to the bbox centre per axis when the
+    reduced extent would vanish. Returns (cx, cy, notes)
+    in LOCAL frame coordinates (v81)."""
+    fb = face_box(uf, face)
+    if fb is None:
+        return None
+    lb = obj_box_local(uf, face, frame)
+    if lb is None:
+        lb = box_local(frame, fb)
+    cx, cy = (lb[0] + lb[3]) / 2.0, (lb[1] + lb[4]) / 2.0
+    notes = []
+    try:
+        edges = face.GetEdges()
+    except Exception:
+        return (cx, cy, notes)
+    feats = []
+    for e in edges:
+        el = obj_box_local(uf, e, frame)
+        if el is None:
+            continue
+        if el[3] - el[0] > 0.05 and el[4] - el[1] > 0.05:
+            feats.append(el)
+    if not feats:
+        return (cx, cy, notes)
+
+    def axis_centre(v0, v1, spans, name, old):
+        a, b = v0, v1
+        for (g0, g1) in spans:
+            if g0 <= v0 + 0.05:
+                a = max(a, g1)
+            if g1 >= v1 - 0.05:
+                b = min(b, g0)
+        if b - a > 0.1:
+            c = (a + b) / 2.0
+            if abs(c - old) > 0.002:
+                notes.append(
+                    "所选面轮廓修正：{0} {1:.3f} → {2:.3f}"
+                    "（减去面上外形特征后重算）".format(
+                        name, old, c))
+            return c
+        return old
+
+    cx = axis_centre(lb[0], lb[3],
+                     [(el[0], el[3]) for el in feats], "X", cx)
+    cy = axis_centre(lb[1], lb[4],
+                     [(el[1], el[4]) for el in feats], "Y", cy)
+    return (cx, cy, notes)
+
+def centre_pick_plane(uf, obj):
+    """A centre pick -> (kind, point, normal): kind is "face",
+    "plane" (datum plane / datum-plane feature) or "point"
+    (normal None)."""
+    if isinstance(obj, NXOpen.Face):
+        n = face_normal(uf, obj)
+        fb = face_box(uf, obj)
+        if n is None or fb is None:
+            return None
+        return ("face", box_centre(fb), n)
+    if isinstance(obj, NXOpen.Point):
+        c = obj.Coordinates
+        return ("point", (float(c.X), float(c.Y), float(c.Z)),
+                None)
+    try:
+        dp = obj.DatumPlane
+        o = dp.Origin
+        n = dp.Normal
+        return ("plane", (float(o.X), float(o.Y), float(o.Z)),
+                (float(n.X), float(n.Y), float(n.Z)))
+    except Exception:
+        pass
+    try:
+        o = obj.Origin
+        n = obj.Normal
+        return ("plane", (float(o.X), float(o.Y), float(o.Z)),
+                (float(n.X), float(n.Y), float(n.Z)))
+    except Exception:
+        return None
+
+
+def detect_base_top(uf, body, bb):
+    """Auto base-top height for a body picked directly: the
+    lowest horizontal face level strictly inside the body's
+    Z range (the base's top annulus on a standard electrode).
+    None when not found."""
+    levels = []
+    try:
+        all_faces = body.GetFaces()
+    except Exception:
+        return None
+    for f in all_faces:
+        n = face_normal(uf, f)
+        if n is None or abs(n[2]) < 0.9:
+            continue
+        fb = face_box(uf, f)
+        if fb is None:
+            continue
+        z = (fb[2] + fb[5]) / 2.0
+        if bb[2] + 0.01 < z < bb[5] - 0.01:
+            levels.append(z)
+    if not levels:
+        return None
+    return min(levels)
+
+
+def split_quadrants(uf, work, forming, cpt, cu, cv,
+                    frame=IDENT_FRAME):
+    """Split the forming part by the two centre planes
+    perpendicular to the local X and Y axes through the
+    centre point cpt (a global 3D point on both planes);
+    returns the list of pieces (1-4)."""
+    fb = body_box_local(uf, forming, frame)
+    pieces = [forming]
+    if fb[0] + 1e-6 < cu < fb[3] - 1e-6:
+        pieces = split_body_by_plane(work, forming, cpt,
+                                     frame[0])
+    out = []
+    for pc in pieces:
+        pb = body_box_local(uf, pc, frame)
+        if pb[1] + 1e-6 < cv < pb[4] - 1e-6:
+            out.extend(split_body_by_plane(
+                work, pc, cpt, frame[1]))
+        else:
+            out.append(pc)
+    return out
+
+def remove_parameters(work, bodies):
+    rb = work.Features.CreateRemoveParametersBuilder()
+    try:
+        for b in bodies:
+            rb.Objects.Add(b)
+        rb.Commit()
+    finally:
+        try:
+            rb.Destroy()
+        except Exception:
+            pass
+
+
+def update_error_features(session, work):
+    """v165 diagnostic: force a full part update, then
+    return [(feature type, feature name, [messages])] for
+    every feature carrying error messages. Remove
+    Parameters updates the tree before dissolving it; a
+    feature that cannot re-update blocks the removal
+    (field evidence 2026-12-02: the user's forced update
+    on the result reported blend failures). Naming the
+    features in the run log replaces manual deletion
+    tests, which corrupt the tree they probe (deleting a
+    mid-tree chamfer cascades into its blends)."""
+    try:
+        session.UpdateManager.ClearErrorList()
+    except Exception:
+        pass
+    try:
+        _m = session.SetUndoMark(
+            NXOpen.Session.MarkVisibility.Invisible,
+            "LUX update check")
+        try:
+            session.UpdateManager.DoUpdate(_m)
+        finally:
+            try:
+                session.DeleteUndoMark(_m)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    out = []
+    for f in work.Features:
+        msgs = None
+        try:
+            _gm = f.GetFeatureErrorMessages
+            msgs = _gm() if callable(_gm) else _gm
+        except Exception:
+            msgs = None
+        if msgs:
+            try:
+                _nm = f.Name
+            except Exception:
+                _nm = "?"
+            out.append((type(f).__name__, _nm,
+                        [str(_x) for _x in msgs]))
+    return out
+
+
+def remove_params_and_refetch(uf, work, bodies):
+    """Remove parameters, then return the live body objects
+    (tags normally survive; fall back to a bounding-box
+    match over the part's bodies)."""
+    want = [(b.Tag, body_box(uf, b)) for b in bodies]
+    remove_parameters(work, bodies)
+    alive = {}
+    try:
+        for wb in work.Bodies:
+            alive[wb.Tag] = wb
+    except Exception:
+        pass
+
+    def same(bb0, bb1):
+        return (bb1 is not None and all(
+            abs(bb1[i] - bb0[i]) < 0.01 for i in range(6)))
+
+    out = []
+    for tag, bb0 in want:
+        cand = alive.get(tag)
+        ok = False
+        if cand is not None:
+            try:
+                ok = same(bb0, body_box(uf, cand))
+            except Exception:
+                ok = False
+        if not ok:
+            cand = None
+            for wb in alive.values():
+                try:
+                    bb1 = body_box(uf, wb)
+                except Exception:
+                    continue
+                if same(bb0, bb1):
+                    cand = wb
+                    break
+        if cand is None:
+            raise Exception("去除参数后找不到对应的实体")
+        out.append(cand)
+    return out
+
+
+def _face_sig(uf, face):
+    """Geometry signature of a face, for re-anchoring
+    after a mid-pipeline Remove Parameters: (face type,
+    data point, direction, radius, extra, bbox centre)
+    straight from AskFaceData + face_center."""
+    try:
+        data = uf.Modeling.AskFaceData(face.Tag)
+        _t = int(data[0])
+        _pt = (float(data[1][0]), float(data[1][1]),
+               float(data[1][2]))
+        _dr = (float(data[2][0]), float(data[2][1]),
+               float(data[2][2]))
+        _r = float(data[4])
+        _ex = float(data[5])
+    except Exception:
+        return None
+    _c = face_center(uf, face)
+    if _c is None:
+        return None
+    return (_t, _pt, _dr, _r, _ex,
+            (float(_c[0]), float(_c[1]), float(_c[2])))
+
+
+def _sig_match(sa, sb):
+    """A match cost when two signatures can be the same
+    face (before/after a parameter removal), else None."""
+    if sa is None or sb is None or sa[0] != sb[0]:
+        return None
+    _t = sa[0]
+    _cd = math.sqrt(sum((sa[5][i] - sb[5][i]) ** 2
+                        for i in range(3)))
+    if _t == 18:
+        # Sphere: the data point IS the centre.
+        _pd = math.sqrt(sum((sa[1][i] - sb[1][i]) ** 2
+                            for i in range(3)))
+        if _pd > 0.1 or abs(sa[3] - sb[3]) > 0.01:
+            return None
+        return _pd
+    if abs(v_dot(sa[2], sb[2])) < 0.999:
+        return None
+    if _t in (16, 17, 19):
+        # Axis line distance (axes do not move when a
+        # face is healed or offset along its normal).
+        _d = [sb[1][i] - sa[1][i] for i in range(3)]
+        _ax = v_dot(_d, sa[2])
+        _perp = math.sqrt(max(
+            0.0, v_dot(_d, _d) - _ax * _ax))
+        if _perp > 0.06:
+            return None
+        if _t == 17 and abs(sa[4] - sb[4]) > 0.01:
+            return None
+        if _t in (16, 19) and abs(sa[3] - sb[3]) > 0.06:
+            return None
+        if _cd > 0.6:
+            return None
+        return _cd + _perp
+    if _cd > 0.6:
+        return None
+    return _cd
+
+
+def mid_remove_params(uf, work, bodies, recs, specs,
+                      nbrs_by_tag, face_by_tag, lines,
+                      stage):
+    """User process rule (2026-12-01 18:04): after the
+    top C/R features are deleted, and again immediately
+    after the side scaling, remove parameters so the
+    following operations run on a dumb solid, exactly
+    like his manual workflow (a final removal at the
+    end of the run already exists). Removing parameters
+    rebuilds the bodies: face objects die and face tags
+    change, so every recorded structure is re-anchored
+    by geometry signature (type + axis + centre, greedy
+    nearest assignment) and the pipeline continues in
+    the new tag space; faces that no longer exist keep
+    their old tags, exactly as deleted faces do today.
+    Any failure leaves the state untouched and the run
+    continues the old way -- this step never kills a
+    run."""
+    # v166: clear any error-state features first -- one
+    # broken blend/chamfer blocks the removal outright.
+    sweep_errored_features(None, work, lines, stage)
+    try:
+        _old = {}
+        for _bk in bodies:
+            _b = bodies[_bk]
+            if _b is None:
+                continue
+            try:
+                for _f in _b.GetFaces():
+                    _old[_f.Tag] = _face_sig(uf, _f)
+            except Exception:
+                pass
+        _keys = list(bodies.keys())
+        _list = [bodies[_k] for _k in _keys
+                 if bodies[_k] is not None]
+        if not _list:
+            return {}
+        _new_list = remove_params_and_refetch(
+            uf, work, _list)
+        if len(_new_list) != len(_list):
+            raise Exception("实体对应数量不一致")
+        _nb = {}
+        _ni = 0
+        for _k in _keys:
+            if bodies[_k] is None:
+                _nb[_k] = None
+            else:
+                _nb[_k] = _new_list[_ni]
+                _ni += 1
+        _new = {}
+        for _b in _new_list:
+            if _b is None:
+                continue
+            try:
+                for _f in _b.GetFaces():
+                    _new[_f.Tag] = (_face_sig(uf, _f), _f)
+            except Exception:
+                pass
+        _cand = []
+        for _ot, _os in _old.items():
+            if _os is None:
+                continue
+            for _nt, (_ns, _f) in _new.items():
+                _d = _sig_match(_os, _ns)
+                if _d is not None:
+                    _cand.append((_d, _ot, _nt))
+        _cand.sort()
+        _xlate = {}
+        _used = set()
+        for _d, _ot, _nt in _cand:
+            if _ot in _xlate or _nt in _used:
+                continue
+            _xlate[_ot] = _nt
+            _used.add(_nt)
+
+        def _x(_t):
+            return _xlate.get(_t, _t)
+
+        bodies.clear()
+        bodies.update(_nb)
+        face_by_tag.clear()
+        for _nt, (_ns, _f) in _new.items():
+            face_by_tag[_nt] = _f
+        _nr = {}
+        for _ot, _rec in recs.items():
+            _nt = _x(_ot)
+            if _nt in _new:
+                _rec["face"] = _new[_nt][1]
+            _ch = _rec.get("chamfer")
+            if _ch is not None and _ch.get("pair"):
+                _ch["pair"] = tuple(
+                    _x(_t) for _t in _ch["pair"])
+            # v200 (NEW-04 circle regression): ring
+            # patches carry tag references too. The
+            # harvest in Phase 3b looks the ring BASE
+            # face up by ring_base in the CURRENT body;
+            # leaving it in the pre-removal tag space
+            # made fresh.get() miss after a removal
+            # renumbered the base, so the arc edges
+            # around the cone stations were never
+            # harvested into the chamfer call and the
+            # cones closed with plane facets instead.
+            if _rec.get("ring_base") is not None:
+                _rec["ring_base"] = _x(
+                    _rec["ring_base"])
+            if _rec.get("ring_rims"):
+                _rec["ring_rims"] = [
+                    _x(_t) for _t in _rec["ring_rims"]]
+            _cp = _rec.get("cone_patch")
+            if _cp is not None and _cp.get(
+                    "round_tag") is not None:
+                _cp["round_tag"] = _x(
+                    _cp["round_tag"])
+            _nr[_nt] = _rec
+        recs.clear()
+        recs.update(_nr)
+        for _sp in specs:
+            if "tag" in _sp:
+                _sp["tag"] = _x(_sp["tag"])
+            if _sp.get("pair"):
+                _sp["pair"] = tuple(
+                    _x(_t) for _t in _sp["pair"])
+            if _sp.get("nbr_tags"):
+                _sp["nbr_tags"] = [
+                    _x(_t) for _t in _sp["nbr_tags"]]
+        _nn = {}
+        for _ot, _vals in nbrs_by_tag.items():
+            _nn[_x(_ot)] = set(_x(_t) for _t in _vals)
+        nbrs_by_tag.clear()
+        nbrs_by_tag.update(_nn)
+        lines.append(
+            "工序移除参数[{0}]：已移除，后续操作在无参数"
+            "实体上进行（面对应 {1}/{2}，其余为已删除面）"
+            .format(stage, len(_xlate), len(_old)))
+        return _xlate
+    except Exception as exc:
+        lines.append(
+            "工序移除参数[{0}]未执行（{1}），按原流程继续"
+            .format(stage, exc))
+        return {}
+
+
+def _dodge_centre(c0, forbid, lo, hi):
+    def blocked(v):
+        for a, b in forbid:
+            if a - 0.1 < v < b + 0.1:
+                return True
+        return False
+
+    if not blocked(c0):
+        return c0, True
+    cand = []
+    for a, b in forbid:
+        cand.append(a - 0.1)
+        cand.append(b + 0.1)
+    good = [v for v in cand
+            if not blocked(v) and lo + 0.5 < v < hi - 0.5]
+    if not good:
+        return c0, False
+    good.sort(key=lambda v: abs(v - c0))
+    return good[0], True
+
+
+def adjust_centre(uf, body, bb, cx0, cy0, lines, gap=0.05,
+                  frame=IDENT_FRAME):
+    """Centre planes must AVOID the C-chamfer faces (user,
+    2026-11-19): the centre may not be computed over a
+    range that includes a chamfer / round / slant region,
+    and the split plane itself must not cross any such
+    face. The plane must also keep clear of step
+    (shoulder) faces: on a stepped forming station the
+    widest-gap centre landed ~0.02 mm from the step face,
+    the split shaved a sliver off the step and the inner
+    offset failed on it (v30 test). Per axis: collect the
+    protected faces' extents and the shoulder positions;
+    the nominal centre is kept when it crosses no feature
+    and clears every shoulder; otherwise the centre moves
+    to the middle of the widest clean sub-zone; if none
+    exists, fall back to the nominal centre with a
+    warning. bb and the returned centre are in LOCAL
+    frame coordinates (v81); with the identity frame this
+    is exactly the old global-axis behaviour."""
+    x_iv = []
+    y_iv = []
+    x_sh = []
+    y_sh = []
+    try:
+        all_faces = body.GetFaces()
+    except Exception:
+        return cx0, cy0
+    for f in all_faces:
+        n = face_normal(uf, f)
+        if n is None:
+            continue
+        lb = obj_box_local(uf, f, frame)
+        if lb is None:
+            continue
+        ext_x = lb[3] - lb[0]
+        ext_y = lb[4] - lb[1]
+        ext_z = lb[5] - lb[2]
+        nl = loc_vec(frame, n)
+        if abs(nl[0]) > 0.1 and ext_x > 0.01:
+            x_iv.append((lb[0], lb[3]))
+        if abs(nl[1]) > 0.1 and ext_y > 0.01:
+            y_iv.append((lb[1], lb[4]))
+        # Shoulder (step) faces: axis-normal planes strictly
+        # inside the body range with real area.
+        if (abs(nl[0]) > 0.9 and ext_x < 0.01 and ext_y > 0.5
+                and ext_z > 0.2
+                and bb[0] + 0.01 < lb[0] < bb[3] - 0.01):
+            x_sh.append(lb[0])
+        if (abs(nl[1]) > 0.9 and ext_y < 0.01 and ext_x > 0.5
+                and ext_z > 0.2
+                and bb[1] + 0.01 < lb[1] < bb[4] - 0.01):
+            y_sh.append(lb[1])
+
+    def fmt(iv):
+        iv = sorted(iv)
+        txt = "、".join("{0:.2f}~{1:.2f}".format(a, b)
+                        for a, b in iv[:8]) or "无"
+        if len(iv) > 8:
+            txt += "…"
+        return txt
+
+    def fmt_sh(vs):
+        return "、".join("{0:.2f}".format(v)
+                         for v in sorted(vs)[:6]) or "无"
+    lines.append("中心分析：实体 X {0:.2f}~{1:.2f} | Y "
+                 "{2:.2f}~{3:.2f}；X 特征区 {4} | Y 特征区 "
+                 "{5}；X 台阶 {6} | Y 台阶 {7}".format(
+                     bb[0], bb[3], bb[1], bb[4],
+                     fmt(x_iv), fmt(y_iv),
+                     fmt_sh(x_sh), fmt_sh(y_sh)))
+
+    def pick(c0, iv, shoulders, lo, hi):
+        clear = max(0.2, 2.0 * gap)
+        merged = []
+        for a, b in sorted(iv):
+            if merged and a <= merged[-1][1]:
+                merged[-1] = (merged[-1][0],
+                              max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+
+        def crosses(v):
+            for a, b in merged:
+                if a + 0.02 < v < b - 0.02:
+                    return True
+            return False
+
+        def near_shoulder(v):
+            for sp in shoulders:
+                if abs(v - sp) < clear:
+                    return True
+            return False
+
+        if not crosses(c0) and not near_shoulder(c0):
+            return c0, True
+        zones = []
+        prev = lo
+        for a, b in merged:
+            if a > prev:
+                zones.append((prev, a))
+            prev = max(prev, b)
+        if prev < hi:
+            zones.append((prev, hi))
+        subs = []
+        for (z0, z1) in zones:
+            pts = [z0]
+            for sp in sorted(shoulders):
+                if z0 < sp < z1:
+                    pts.append(sp - clear)
+                    pts.append(sp + clear)
+            pts.append(z1)
+            for i in range(0, len(pts) - 1, 2):
+                a, b = pts[i], pts[i + 1]
+                if b - a > 0.05:
+                    subs.append((a, b))
+        if not subs:
+            return c0, False
+        subs.sort(key=lambda g: (-(g[1] - g[0]),
+                                 abs((g[0] + g[1]) / 2.0 - c0)))
+        a, b = subs[0]
+        return (a + b) / 2.0, True
+
+    cx, okx = pick(cx0, x_iv, x_sh, bb[0], bb[3])
+    cy, oky = pick(cy0, y_iv, y_sh, bb[1], bb[4])
+    if abs(cx - cx0) > 1e-9:
+        lines.append("中心避开C角：X {0:.3f} → {1:.3f}"
+                     "".format(cx0, cx))
+    elif not okx:
+        lines.append("提示：X 向找不到不穿过C角面、又避开"
+                     "台阶的位置，按原中心分割")
+    if abs(cy - cy0) > 1e-9:
+        lines.append("中心避开C角：Y {0:.3f} → {1:.3f}"
+                     "".format(cy0, cy))
+    elif not oky:
+        lines.append("提示：Y 向找不到不穿过C角面、又避开"
+                     "台阶的位置，按原中心分割")
+    return cx, cy
+
+def _diag_boxes(lines, tag, bodies, uf, frame):
+    """Diagnostic (v86): print each piece's local box so a
+    failing run shows exactly which step displaced a
+    piece, instead of another round of guessing."""
+    for i, b in enumerate(bodies):
+        try:
+            bb = body_box_local(uf, b, frame)
+            lines.append(
+                "诊断 {0} 块{1}：U {2:.3f}~{3:.3f} | "
+                "V {4:.3f}~{5:.3f} | W {6:.3f}~{7:.3f}"
+                .format(tag, i, bb[0], bb[3], bb[1],
+                        bb[4], bb[2], bb[5]))
+        except Exception:
+            lines.append("诊断 {0} 块{1}：包围盒读取失败"
+                         .format(tag, i))
+
+
+def inner_cut_faces(uf, piece, cu, cv, frame=IDENT_FRAME):
+    """The piece's inner faces: the planar faces lying on
+    the two centre planes (created by the quadrant split).
+    A cut face is planar, its normal is parallel to a
+    local axis, and its plane sits exactly on the centre
+    coordinate along that axis (v81: tested on the face's
+    own plane, so it works in any frame; a boundary face
+    that merely coincides with a centre plane is kept out
+    by the S4 centre guard in square_scale_body)."""
+    out = []
+    try:
+        all_faces = piece.GetFaces()
+    except Exception:
+        return out
+    for f in all_faces:
+        po = plane_of(uf, f)
+        if po is None:
+            continue
+        pt, n = po
+        nl = loc_vec(frame, n)
+        lp = loc_pt(frame, pt)
+        if (abs(abs(nl[0]) - 1.0) < 0.01
+                and abs(lp[0] - cu) < 0.005):
+            out.append(f)
+        elif (abs(abs(nl[1]) - 1.0) < 0.01
+                and abs(lp[1] - cv) < 0.005):
+            out.append(f)
+    return out
+
+def square_scale_body(uf, work, body, gap, lines, spec=None,
+                      frame=IDENT_FRAME):
+    """SQUARE mode on a single solid (the operator handles
+    the base himself, 2026-11-19): split the solid into
+    four parts by the two vertical centre planes, remove
+    parameters, shift all parts toward the centre at once,
+    unite. All centre / split / shift / measure math runs
+    in the local frame (v81). Returns (final_body,
+    check_head, (sx, sy, sz)) with the measured single-side
+    shrink along the local axes."""
+    bb = body_box_local(uf, body, frame)
+    cx = (bb[0] + bb[3]) / 2.0
+    cy = (bb[1] + bb[4]) / 2.0
+    cx_src = "自动（外形中心）"
+    cy_src = "自动（外形中心）"
+    if spec:
+        if spec.get("cu") is not None:
+            cx = float(spec["cu"])
+            cx_src = "指定基准"
+        if spec.get("cv") is not None:
+            cy = float(spec["cv"])
+            cy_src = "指定基准"
+    lines.append("分割中心：X {0:.3f}（{1}）| Y {2:.3f}（{3}）"
+                 .format(cx, cx_src, cy, cy_src))
+    # S4 guard (v81): a centre ON the body's boundary along
+    # an axis makes that axis's split plane coincide with
+    # the boundary face -- the body then splits into 2
+    # parts only, the boundary face is misread as an inner
+    # cut face and offset, and the shift translates the
+    # whole body, so the axis shrinks by half the gap on
+    # average while the run still reports success
+    # (2026-11-23 video: NP06M30325_M16-ES-3D.prt, centre
+    # Y -2.420 == body Y min -2.42, measured Y -0.025 at
+    # gap 0.05). Fall back to that axis's body-range
+    # centre and say so.
+    for _ax, _nm in ((0, "X"), (1, "Y")):
+        _lo, _hi = bb[_ax], bb[_ax + 3]
+        _c = cx if _ax == 0 else cy
+        if _c - _lo < 0.02 or _hi - _c < 0.02:
+            _nc = (_lo + _hi) / 2.0
+            lines.append(
+                "中心落在实体边界（{0} 向 {1:.3f}，距边界不足"
+                " 0.02），已改用实体范围中心 {2:.3f}".format(
+                    _nm, _c, _nc))
+            if _ax == 0:
+                cx = _nc
+            else:
+                cy = _nc
+    cx, cy = adjust_centre(uf, body, bb, cx, cy, lines, gap,
+                           frame)
+    wmid = (bb[2] + bb[5]) / 2.0
+    cpt = glob_vec(frame, cx, cy, wmid)
+    pieces = split_quadrants(uf, work, body, cpt, cx, cy,
+                             frame)
+    lines.append("实体已分割为 {0} 个部分".format(len(pieces)))
+    _diag_boxes(lines, "分割后", pieces, uf, frame)
+    pieces = remove_params_and_refetch(uf, work, pieces)
+    lines.append("已去除参数（分割后、移动前）")
+    # Inner faces first (user, 2026-11-19): offset the cut
+    # faces on the centre planes inward by the gap, outer
+    # faces untouched. After the shift the four parts then
+    # meet exactly flush on the centre planes, with no
+    # overlapping excess for the unite to swallow.
+    n_in = 0
+    for pc in pieces:
+        cf = inner_cut_faces(uf, pc, cx, cy, frame)
+        if not cf:
+            continue
+        ok, fail = offset_with_fallback(work, cf, gap, lines)
+        if fail:
+            raise Exception("内侧面偏置失败")
+        n_in += ok
+    if n_in:
+        lines.append("内侧面已局部偏置 {0:.3f}（{1} 个面，"
+                     "外侧不动）".format(gap, n_in))
+        # The offset re-parameterised the pieces; remove
+        # parameters again so the shift moves dumb solids
+        # (user, 2026-11-19).
+        pieces = remove_params_and_refetch(uf, work, pieces)
+        lines.append("已去除参数（偏置后、移动前）")
+        _diag_boxes(lines, "偏置后", pieces, uf, frame)
+    moved = []
+    for _i, pc in enumerate(pieces):
+        pb = body_box_local(uf, pc, frame)
+        pcx = (pb[0] + pb[3]) / 2.0
+        pcy = (pb[1] + pb[4]) / 2.0
+        du = -gap if pcx > cx else gap
+        dv = -gap if pcy > cy else gap
+        # The deltas are FRAME components: the run's WCS
+        # is the temporary electrode frame (TempWcs), so
+        # Delta XYZ follows the electrode directly.
+        moved.append(move_body(work, pc, du, dv, 0.0))
+        lines.append(
+            "诊断 平移 块{0}：中心 ({1:.3f}, {2:.3f}) → "
+            "du {3:+.3f} dv {4:+.3f}（临时坐标分量）"
+            .format(_i, pcx, pcy, du, dv))
+    lines.append("上下左右同时向中心偏移 {0:.3f}".format(gap))
+    _diag_boxes(lines, "移动后", moved, uf, frame)
+    # Unite in face-adjacency order, with retries (v83).
+    # A diagonally opposite quadrant touches the first
+    # piece along an edge only, and NX refuses that unite
+    # ("工具体完全在目标体外"). The raw split order is
+    # orientation-dependent -- the same part united in the
+    # global frame but failed in the rotated frame
+    # (2026-11-23 v82 run) -- so cycle the quadrants
+    # (each new piece then shares a face with the growing
+    # union) and defer any piece that still refuses to a
+    # later pass.
+    def _quad(pc):
+        pb = body_box_local(uf, pc, frame)
+        su = 1 if (pb[0] + pb[3]) / 2.0 > cx else 0
+        sv = 1 if (pb[1] + pb[4]) / 2.0 > cy else 0
+        return (su, sv)
+
+    _cyc = {(0, 0): 0, (0, 1): 1, (1, 1): 2, (1, 0): 3}
+    moved.sort(key=lambda pc: _cyc.get(_quad(pc), 9))
+    final = moved[0]
+    rest = list(moved[1:])
+    while rest:
+        progressed = False
+        for pc in list(rest):
+            try:
+                final = unite_bodies(work, final, pc)
+                rest.remove(pc)
+                progressed = True
+            except Exception:
+                pass
+        lines.append("诊断 合并一轮后：剩余 {0} 块"
+                     .format(len(rest)))
+        if not progressed:
+            raise Exception("合并失败：有部分与主体不接触")
+    if len(moved) > 1:
+        lines.append("各部分已求和合并")
+    after = body_box_local(uf, final, frame)
+    sx = ((after[0] - bb[0]) + (bb[3] - after[3])) / 2.0
+    sy = ((after[1] - bb[1]) + (bb[4] - after[4])) / 2.0
+    sz = ((after[2] - bb[2]) + (bb[5] - after[5])) / 2.0
+    check_head = (
+        "实测单边火花位：X {0} | Y {1} | Z {2}"
+        "（设定火花位 {3}）".format(
+            meas_disp(sx), meas_disp(sy), meas_disp(sz),
+            gap_disp(gap)))
+    lines.append(check_head)
+    return final, check_head, (sx, sy, sz)
+
+class SparkGapDialog(object):
+
+    def __init__(self):
+        self.session = NXOpen.Session.GetSession()
+        self.ui = NXOpen.UI.GetUI()
+        self.uf = NXOpen.UF.UFSession.GetUFSession()
+        self.lw = self.session.ListingWindow
+        dlx = find_dlx()
+        if dlx is None:
+            raise RuntimeError(
+                "lux_spark_gap.dlx not found (looked in "
+                "D:\\LuxTools and next to the journal). Build it "
+                "once in Block UI Styler - see instructions.")
+        self.dlx_path = dlx
+        self.dialog = self.ui.CreateDialog(dlx)
+        self.dialog.AddApplyHandler(self.apply_cb)
+        self.dialog.AddOkHandler(self.ok_cb)
+        self.dialog.AddCancelHandler(self.cancel_cb)
+        self.dialog.AddUpdateHandler(self.update_cb)
+        try:
+            self.dialog.AddFilterHandler(self.filter_cb)
+        except Exception:
+            pass
+        self.dialog.AddInitializeHandler(self.initialize_cb)
+        self.dialog.AddDialogShownHandler(self.shown_cb)
+        self.face_block = None
+        self.mode_block = None
+        self.gap_block = None
+        self.center_block = None
+        self.info_block = None
+        self._logbuf = []
+        self._lw_live = False
+        self._last_key = None
+
+    def log(self, text):
+        # Listing output is BUFFERED, not written: in
+        # NX 10 a WriteLine to the closed information
+        # window pops it open, which is exactly what
+        # the operator asked to avoid (v79). The buffer
+        # flushes only when the window is wanted (the
+        # dialog toggle / the condition flag) or when
+        # a run failed.
+        if self._lw_live:
+            try:
+                self.lw.WriteLine(text)
+            except Exception:
+                pass
+        else:
+            self._logbuf.append(text)
+
+    def _open_listing(self):
+        try:
+            self.lw.Open()
+        except Exception:
+            pass
+        self._lw_live = True
+        for _t in self._logbuf:
+            try:
+                self.lw.WriteLine(_t)
+            except Exception:
+                pass
+        self._logbuf = []
+
+    def _want_listing(self):
+        """True when the operator asked for the
+        information window: the dialog's 显示信息窗口
+        toggle when the .dlx has one, else the
+        condition library's show_listing flag."""
+        if self.info_block is not None:
+            try:
+                return bool(self.info_block.GetProperties()
+                            .GetLogical("Value"))
+            except Exception:
+                return False
+        return bool(COND.get("show_listing", 0))
+
+    def show(self):
+        return self.dialog.Show()
+
+    def dispose(self):
+        if self.dialog is not None:
+            self.dialog.Dispose()
+            self.dialog = None
+
+    # ---- callbacks ----
+    def initialize_cb(self):
+        top = self.dialog.TopBlock
+        self.face_block = top.FindBlock("faceSelect")
+        self.mode_block = top.FindBlock("modeEnum")
+        self.gap_block = top.FindBlock("gapDouble")
+        # Optional block (square mode): the operator may pick
+        # the centre datum planes / a centre point. Absent from
+        # older .dlx files -> auto centre, as before.
+        try:
+            self.center_block = top.FindBlock("centerSelect")
+        except Exception:
+            self.center_block = None
+        # Optional block (v78, modelled on NX's own
+        # Measure dialog): a 结果显示 toggle named
+        # showInfoToggle -- tick it and the information
+        # window opens with the full report; unticked
+        # (the default) runs stay quiet. Absent from
+        # older .dlx files -> the condition library's
+        # show_listing decides, as in v77.
+        try:
+            self.info_block = top.FindBlock("showInfoToggle")
+        except Exception:
+            self.info_block = None
+        if self.center_block is not None:
+            try:
+                self.center_block.GetProperties().SetEnum(
+                    "SelectMode", 1)  # 1 = multiple
+            except Exception:
+                pass
+            # Without a mask, clicks on a solid return the
+            # whole Body and the centre pick never registers.
+            face_mask = NXOpen.Selection.MaskTriple(
+                NXOpen.UF.UFConstants.UF_solid_type, 0,
+                NXOpen.UF.UFConstants
+                .UF_UI_SEL_FEATURE_ANY_FACE)
+            try:
+                feat_mask = NXOpen.Selection.MaskTriple(
+                    NXOpen.UF.UFConstants.UF_feature_type, 0, 0)
+                self.center_block.SetSelectionFilter(
+                    NXOpen.Selection.SelectionAction
+                    .ClearAndEnableSpecific,
+                    [face_mask, feat_mask])
+            except Exception:
+                try:
+                    self.center_block.SetSelectionFilter(
+                        NXOpen.Selection.SelectionAction
+                        .ClearAndEnableSpecific, [face_mask])
+                except Exception:
+                    pass
+        # Faces always; whole bodies too in square mode (the
+        # split method works on the body directly).
+        self.apply_face_mask(True)
+        try:
+            self.face_block.GetProperties().SetEnum(
+                "SelectMode", 1)  # 1 = multiple
+        except Exception:
+            pass
+
+    def shown_cb(self):
+        # Initial value stays 0 by the operator's design: he must
+        # type the value consciously; a 0 run is a safe no-op.
+        # The centre datum block is live in every mode
+        # except SPHERE (v99 enum: 0 方形缩放, 1 方形分割
+        # 平移法, 2 圆形摇摆, 3 球形摇摆).
+        try:
+            idx = int(self.mode_block.GetProperties().GetEnum(
+                "Value"))
+            self.apply_centre_enable(idx in (0, 1, 2))
+        except Exception:
+            pass
+
+    def apply_centre_enable(self, on):
+        # The centre datum serves SQUARE (split centre) and
+        # CIRCLE (v81: the pick fixes the Z direction only).
+        # In SPHERE it is ignored entirely (user, 2026-11-19:
+        # sphere just selects the object), so grey the block
+        # out there.
+        try:
+            if self.center_block is not None:
+                self.center_block.Enable = bool(on)
+        except Exception:
+            pass
+
+    def apply_face_mask(self, include_body):
+        # The block selects whole solid bodies only (the
+        # operator's contract since v17); faces are derived
+        # from the body where a mode still needs them.
+        try:
+            try:
+                bsub = NXOpen.UF.UFConstants \
+                    .UF_UI_SEL_FEATURE_SOLID_BODY
+            except Exception:
+                bsub = 36
+            masks = [NXOpen.Selection.MaskTriple(
+                NXOpen.UF.UFConstants.UF_solid_type, 0, bsub)]
+            self.face_block.SetSelectionFilter(
+                NXOpen.Selection.SelectionAction
+                .ClearAndEnableSpecific, masks)
+        except Exception:
+            try:
+                self.face_block.AddFilter(
+                    NXOpen.BlockStyler.SelectObject.FilterType
+                    .Bodies)
+            except Exception:
+                pass
+
+    def update_cb(self, block):
+        # Square mode may pick whole bodies; circle/sphere
+        # need faces, so narrow the mask when the mode changes.
+        try:
+            if (block.Name == "modeEnum"
+                    and self.face_block is not None):
+                idx = int(block.GetProperties().GetEnum(
+                    "Value"))
+                self.apply_face_mask(idx == 0)
+                self.apply_centre_enable(idx in (0, 1, 2))
+        except Exception:
+            pass
+        return 0
+
+    def filter_cb(self, block, selected_object):
+        # Second line of defence: the face block accepts faces
+        # only, never whole bodies.
+        try:
+            if block.Name == "faceSelect":
+                if not isinstance(selected_object, NXOpen.Body):
+                    return NXOpen.UF.UFConstants.UF_UI_SEL_REJECT
+            elif block.Name == "centerSelect":
+                ok = isinstance(
+                    selected_object,
+                    (NXOpen.Face, NXOpen.Point,
+                     NXOpen.DatumPlane))
+                if not ok:
+                    ok = (hasattr(selected_object, "Origin")
+                          and hasattr(selected_object, "Normal"))
+                if not ok:
+                    ok = hasattr(selected_object, "DatumPlane")
+                if not ok:
+                    return NXOpen.UF.UFConstants.UF_UI_SEL_REJECT
+        except Exception:
+            pass
+        return NXOpen.UF.UFConstants.UF_UI_SEL_ACCEPT
+
+    def apply_cb(self):
+        return self.run_once()
+
+    def ok_cb(self):
+        return self.run_once()
+
+    def cancel_cb(self):
+        return 0
+
+    # ---- work ----
+    def read_centre_picks(self):
+        """Read the centre-block picks -> a list of
+        {"kind", "point", "normal", "obj", "tag"} dicts
+        (centre_pick_plane unpacked; kind None when the
+        object cannot be read). In SQUARE the picks fix
+        the centre; in SQUARE and CIRCLE the first picked
+        face/plane also fixes the Z direction (v81)."""
+        picks = []
+        if self.center_block is None:
+            return picks
+        try:
+            objs = self.center_block.GetSelectedObjects()
+        except Exception:
+            objs = []
+        for obj in objs or []:
+            tag = None
+            try:
+                tag = obj.Tag
+            except Exception:
+                pass
+            got = centre_pick_plane(self.uf, obj)
+            if got is None:
+                picks.append({"kind": None, "point": None,
+                              "normal": None, "obj": obj,
+                              "tag": tag})
+                continue
+            kind, point, normal = got
+            picks.append({"kind": kind, "point": point,
+                          "normal": normal, "obj": obj,
+                          "tag": tag})
+        return picks
+
+    def determine_frame(self, work, picks, lines):
+        """Fix this run's local frame. The user's rule
+        (2026-11-23 13:30, correcting the v81 guard):
+        the face picked in the centre block IS the
+        Z-perpendicular face -- its normal is the
+        electrode's Z direction, unconditionally, however
+        the electrode sits in the file; only the side
+        faces shrink. With no pick, the ABSOLUTE Z+ is
+        used -- the run never reads the user's WCS (v88:
+        a TempWcs built from this frame governs the run
+        instead). The axis is UNSIGNED
+        (user, 2026-11-23 13:56): the normal's sign is
+        never flipped or compared -- the picked direction
+        only marks which faces are the Z faces (never
+        scaled), and all frame math is sign-symmetric."""
+        wz = [0.0, 0.0, 1.0]
+        z = None
+        for pk in picks:
+            if pk.get("normal") is None:
+                continue
+            n = v_unit([float(pk["normal"][0]),
+                        float(pk["normal"][1]),
+                        float(pk["normal"][2])])
+            if n is None:
+                continue
+            z = n
+            lines.append(
+                "Z 向：由所选{0}法向定 ({1:.3f}, "
+                "{2:.3f}, {3:.3f})".format(
+                    "面" if pk["kind"] == "face"
+                    else "平面", z[0], z[1], z[2]))
+            break
+        if z is None:
+            z = wz
+            lines.append(
+                "Z 向：绝对坐标 Z+ ({0:.3f}, {1:.3f}, "
+                "{2:.3f})".format(z[0], z[1], z[2]))
+        return frame_from_z(z)
+
+    def build_square_spec(self, picks, frame, lines):
+        """The SQUARE centre spec in LOCAL coordinates ->
+        (spec, tags). Mirrors the old read_centre_spec
+        messages and semantics, in the local frame: a
+        picked face/point fixes both centre coordinates
+        (a face via its outline-corrected centre), a
+        picked datum plane fixes the coordinate along its
+        dominant local axis."""
+        spec = {"cu": None, "cv": None, "z": None}
+        tags = []
+        for pk in picks:
+            if pk.get("tag") is not None:
+                tags.append(pk["tag"])
+            if pk["kind"] is None:
+                lines.append("指定的基准对象读不到平面，"
+                             "已忽略")
+                continue
+            kind = pk["kind"]
+            point = pk["point"]
+            normal = pk["normal"]
+            if kind in ("face", "point"):
+                lp = loc_pt(frame, point)
+                cu, cv = lp[0], lp[1]
+                onotes = []
+                if kind == "face":
+                    oc = face_outline_centre(
+                        self.uf, pk["obj"], frame)
+                    if oc is not None:
+                        cu, cv, onotes = oc
+                spec["cu"] = cu
+                spec["cv"] = cv
+                lines.append(
+                    "中心基准：由所选{0}中心定 X {1:.3f} | "
+                    "Y {2:.3f}".format(
+                        "面" if kind == "face" else "点",
+                        cu, cv))
+                lines.extend(onotes)
+                continue
+            nl = loc_vec(frame, normal)
+            ax = max(range(3), key=lambda k: abs(nl[k]))
+            if abs(nl[ax]) < 0.9:
+                lines.append("指定的基准面不与坐标轴平行，"
+                             "已忽略")
+                continue
+            lp = loc_pt(frame, point)
+            if ax == 0:
+                spec["cu"] = lp[0]
+                lines.append("中心基准面：X 中心 = "
+                             "{0:.3f}".format(lp[0]))
+            elif ax == 1:
+                spec["cv"] = lp[1]
+                lines.append("中心基准面：Y 中心 = "
+                             "{0:.3f}".format(lp[1]))
+            else:
+                spec["z"] = lp[2]
+                lines.append("基准台顶面：Z = {0:.3f}"
+                             "（指定）".format(lp[2]))
+        return spec, tags
+
+    def run_square_flow(self, work, faces, gap, spec=None,
+                        spec_lines=None, sel_bodies=None,
+                        frame=IDENT_FRAME):
+        lines = list(spec_lines or [])
+        lines.append("方形方法：分割平移法")
+        total_ok = 0
+        total_fail = 0
+        check_head = ""
+        finals = []
+        # v88: the whole square run works under a
+        # temporary WCS built from this run's frame
+        # (user's design, 2026-11-23); restored and
+        # deleted before the report is written.
+        _tw = TempWcs()
+        _origin = None
+        if spec and spec.get("cu") is not None \
+                and spec.get("cv") is not None:
+            _origin = glob_vec(frame, float(spec["cu"]),
+                               float(spec["cv"]), 0.0)
+        _tw.start(work, self.uf, frame, _origin, lines)
+        self._tw = _tw
+        if gap > MIN_D:
+            by_body = {}
+            for f in faces:
+                try:
+                    fb = f.GetBody()
+                except Exception:
+                    fb = None
+                if fb is not None:
+                    by_body.setdefault(fb.Tag, (fb, []))[1].append(
+                        f)
+            for b in sel_bodies or []:
+                by_body.setdefault(b.Tag, (b, []))
+            for btag in by_body:
+                body, bfaces = by_body[btag]
+                try:
+                    fin, chead, meas = square_scale_body(
+                        self.uf, work, body, gap, lines, spec,
+                        frame)
+                    finals.append(fin)
+                    if chead:
+                        check_head = chead
+                    # Measured gate (v81): a body whose
+                    # measured shrink disagrees with the set
+                    # gap counts as FAILED, never as a silent
+                    # success (the S4 half-gap run reported
+                    # 成功 1 失败 0). Parameters stay on and
+                    # the listing opens, as for any failure.
+                    _tol = max(0.005, 0.2 * gap)
+                    if (abs(meas[0] - gap) > _tol
+                            or abs(meas[1] - gap) > _tol
+                            or abs(meas[2]) > _tol):
+                        total_fail += 1
+                        check_head = (
+                            chead + "｜实测与设定不符")
+                        lines.append(
+                            "实测与设定不符：该实体按失败处理"
+                            "（可按 Ctrl+Z 撤销）")
+                    else:
+                        total_ok += 1
+                except Exception as exc:
+                    total_fail += 1
+                    lines.append("方形缩放失败：{0}".format(exc))
+            # v160: same rule as the main finish (user
+            # decision 2026-12-01 18:01) -- remove even
+            # with failures so the STP can be exported.
+            if total_ok > 0:
+                _sq_removed = False
+                for fin in finals:
+                    rb = None
+                    try:
+                        rb = work.Features.CreateRemoveParametersBuilder()
+                        rb.Objects.Add(fin)
+                        rb.Commit()
+                        _sq_removed = True
+                        lines.append("已移除参数：实体已变为无参数实体")
+                    except Exception as exc:
+                        lines.append(
+                            "移除参数未执行（{0}）".format(exc))
+                    finally:
+                        if rb is not None:
+                            try:
+                                rb.Destroy()
+                            except Exception:
+                                pass
+                if total_fail > 0 and _sq_removed:
+                    lines.append(
+                        "注：本轮有 {0} 个失败项（见上方清单），"
+                        "参数已按设定照常移除".format(
+                            total_fail))
+        _ok, _msgs = _tw.stop(work, self.uf)
+        # v182: same stray-body sweep as the pipeline
+        # (this flow's result bodies are the finals list).
+        _keep = set(self._body_snapshot or ())
+        for _bb4 in finals:
+            try:
+                if _bb4 is not None:
+                    _keep.add(_bb4.Tag)
+            except Exception:
+                pass
+        _sweep_stray_bodies(
+            self.session, work,
+            _keep if self._body_snapshot is not None
+            else None, lines)
+        lines.extend(_msgs)
+        if _CHAMFER_METHOD_FALLBACKS[0]:
+            lines.append(
+                "倒角构建法设置回退 {0} 次（构建器"
+                "沿用默认 Method）".format(
+                    _CHAMFER_METHOD_FALLBACKS[0]))
+        if getattr(self, "_tw", None) is _tw:
+            self._tw = None
+        if faces:
+            sel_desc = "选中 {0} 个面".format(len(faces))
+        else:
+            sel_desc = "选中 {0} 个实体".format(
+                len(sel_bodies or []))
+        header = ("模式 {0} | 火花位 {1} | {2}".format(
+            MODE_CN.get("SQUARE", "SQUARE"), gap_disp(gap),
+            sel_desc))
+        if total_fail > 0 and not self._lw_live:
+            self._open_listing()
+        if self._lw_live:
+            self.lw.WriteLine("===== Lux 火花位（对话框 v218）=====")
+            self.lw.WriteLine(header)
+            for line in lines:
+                self.lw.WriteLine(line)
+            self.lw.WriteLine("完成：成功 {0}，失败 {1}。按 Ctrl+Z "
+                              "可撤销全部。".format(
+                                  total_ok, total_fail))
+        if total_ok == 0 and total_fail == 0:
+            self.ui.NXMessageBox.Show(
+                "Lux 火花位",
+                NXOpen.NXMessageBox.DialogType.Warning,
+                "没有偏置任何面：火花位是 0，或者所选面"
+                "在这个模式下缩量为 0。\n"
+                "请输入数值后重试。")
+        else:
+            self.ui.NXMessageBox.Show(
+                "Lux 火花位",
+                NXOpen.NXMessageBox.DialogType.Information,
+                "{0}\n完成：成功 {1}，失败 {2}\n{3}"
+                "详情见信息窗口或运行档案。".format(
+                    header, total_ok, total_fail,
+                    (check_head + "\n") if check_head else ""))
+        return 0
+
+    def _chain_chamfer_step(self, work, bodies, wa_tag,
+                            wb_tag, right_face, near_pt,
+                            leg_a, leg_r, ctr, n_target,
+                            diag):
+        """One TwoOffsets build for a serial chamfer
+        chain step (v102, case S8; diagnostics v103),
+        with geometric verification. Tries (leg_a,
+        leg_r) first, then the swapped order -- which
+        of the edge's faces FirstOffset belongs to is
+        not documented. A build whose new face does not
+        match the target facet (a NEW plane face near
+        the facet centre with the facet's normal) is
+        rolled back to an undo mark before the next
+        try. The edge is re-found before every try (an
+        undo can invalidate the old edge object). Every
+        stage appends to `diag`; the caller puts those
+        lines into the report when the chain fails, so
+        the case log carries the evidence. Returns the
+        new face object on success, else None."""
+        sess = self.session
+        _tries = [(leg_a, leg_r)]
+        if abs(leg_a - leg_r) > 1e-9:
+            _tries.append((leg_r, leg_a))
+        for _ti, (_la, _lr) in enumerate(_tries):
+            _fresh = {}
+            for _bk in bodies:
+                _b = bodies[_bk]
+                if _b is None:
+                    continue
+                try:
+                    for _bf in _b.GetFaces():
+                        _fresh[_bf.Tag] = _bf
+                except Exception:
+                    pass
+            _fa = _fresh.get(wa_tag)
+            if right_face is None:
+                _fr = _fresh.get(wb_tag)
+            else:
+                _fr = _fresh.get(right_face.Tag)
+            if _fa is None or _fr is None:
+                diag.append(
+                    "串联倒角诊断：试建 {0} 时墙面/右面"
+                    "不在当前体上".format(_ti + 1))
+                return None
+            _edge = find_edge_between(
+                self.uf, _fa, _fr.Tag, near_pt)
+            if _edge is None:
+                diag.append(
+                    "串联倒角诊断：试建 {0} 时找不到"
+                    "转角尖边".format(_ti + 1))
+                return None
+            _before = set(_fresh.keys())
+            _mark = None
+            try:
+                _mark = sess.SetUndoMark(
+                    NXOpen.Session.MarkVisibility.Invisible,
+                    "LUX chain chamfer trial")
+            except Exception:
+                _mark = None
+            _built = False
+            try:
+                apply_chamfer_two(work, _edge, _la, _lr)
+                _built = True
+            except Exception as exc:
+                diag.append(
+                    "串联倒角诊断：试建 {0}（腿 {1:.3f}/"
+                    "{2:.3f}）构建失败（{3}）".format(
+                        _ti + 1, _la, _lr, exc))
+            _found = None
+            _best = None
+            if _built:
+                for _bk in bodies:
+                    _b = bodies[_bk]
+                    if _b is None:
+                        continue
+                    try:
+                        _faces = _b.GetFaces()
+                    except Exception:
+                        continue
+                    for _f in _faces:
+                        if _f.Tag in _before:
+                            continue
+                        _pl = plane_of(self.uf, _f)
+                        if _pl is None:
+                            continue
+                        _dot = abs(sum(
+                            _pl[1][i] * n_target[i]
+                            for i in range(3)))
+                        _fc = face_center(self.uf, _f)
+                        if _fc is None:
+                            continue
+                        _dc = math.sqrt(sum(
+                            (_fc[i] - ctr[i]) ** 2
+                            for i in range(3)))
+                        if _best is None or (
+                                _dot > _best[0]
+                                and _dc < _best[1]):
+                            _best = (_dot, _dc)
+                        if _dot < 0.99 or _dc > 0.35:
+                            continue
+                        _found = _f
+                        break
+                    if _found is not None:
+                        break
+                if _found is None:
+                    diag.append(
+                        "串联倒角诊断：试建 {0}（腿 "
+                        "{1:.3f}/{2:.3f}）已建成但核实"
+                        "未过（最接近的新面：法向点积 "
+                        "{3}，中心距 {4}）".format(
+                            _ti + 1, _la, _lr,
+                            "{0:.3f}".format(_best[0])
+                            if _best else "无新面",
+                            "{0:.3f}".format(_best[1])
+                            if _best else "-"))
+            if _found is not None:
+                if _mark is not None:
+                    try:
+                        sess.DeleteUndoMark(
+                            _mark, "LUX chain chamfer trial")
+                    except Exception:
+                        pass
+                return _found
+            if _mark is not None:
+                try:
+                    sess.UndoToMark(
+                        _mark, "LUX chain chamfer trial")
+                except Exception as exc:
+                    diag.append(
+                        "串联倒角诊断：试建 {0} 回滚失败"
+                        "（{1}），请人工检查该转角".format(
+                            _ti + 1, exc))
+        return None
+
+    def _patch_present(self, bodies, rec, ctr):
+        """The Phase 3e existence test, centred at ctr: a
+        face within tolerance of ctr whose plane normal
+        matches the patch's original plane (or a non-plane
+        face for a curved patch)."""
+        _tol = max(0.30, 1.2 * rec["ring_diag"])
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                _faces = _b.GetFaces()
+            except Exception:
+                continue
+            for _f in _faces:
+                _c = face_center(self.uf, _f)
+                if _c is None:
+                    continue
+                _dd = math.sqrt(sum(
+                    (_c[i] - ctr[i]) ** 2 for i in range(3)))
+                if _dd > _tol:
+                    continue
+                _pl = plane_of(self.uf, _f)
+                if rec["ring_plane"] is not None:
+                    if _pl is None:
+                        continue
+                    _dn = abs(sum(
+                        _pl[1][i] * rec["ring_plane"][1][i]
+                        for i in range(3)))
+                    if _dn < 0.98:
+                        continue
+                elif _pl is not None:
+                    continue
+                return True
+        return False
+
+    def _pair_delete(self, work, bodies, rec, cur_face,
+                     deleted_tags, lines, rev=False):
+        """v141, case S14: delete a round together with
+        its coaxial cone transition (Phase 1.44) in ONE
+        DeleteFace call. With both faces gone the heal
+        closes the corner with planes only (walls,
+        skirts, base), which the kernel accepts where it
+        refused the round alone. Returns True on success
+        (both tags are then in deleted_tags and the
+        success is logged here). v142: rev=True presents
+        the cone first (the heal's seed order can matter
+        to the kernel), and every outcome of a cone-tagged
+        attempt is LOGGED -- the v141 run proved the pair
+        was refused but left no trace of where, which made
+        the refusal undiagnosable."""
+        _ctag = rec.get("cone_tag")
+        if _ctag is None or _ctag in deleted_tags:
+            return False
+        _cf = None
+        for _bk in bodies:
+            _bb2 = bodies[_bk]
+            if _bb2 is None:
+                continue
+            try:
+                for _bf2 in _bb2.GetFaces():
+                    if _bf2.Tag == _ctag:
+                        _cf = _bf2
+                        break
+            except Exception:
+                pass
+            if _cf is not None:
+                break
+        if _cf is None:
+            lines.append(
+                "圆角 R{0:.3f} | 成组删除未执行：圆锥"
+                "过渡面未找到（自动适应诊断）".format(
+                    rec["radius"]))
+            return False
+        try:
+            if rev:
+                delete_faces(work, [_cf, cur_face])
+            else:
+                delete_faces(work, [cur_face, _cf])
+        except Exception as exc:
+            lines.append(
+                "圆角 R{0:.3f} | {1}成组删除失败"
+                "（{2}）（自动适应诊断）".format(
+                    rec["radius"],
+                    "反序" if rev else "", exc))
+            return False
+        deleted_tags.add(rec["face"].Tag)
+        deleted_tags.add(_ctag)
+        lines.append(
+            "圆角 R{0:.3f} | 与同轴圆锥过渡{1}成组删除"
+            "成功（自动适应）".format(
+                rec["radius"], "反序" if rev else ""))
+        return True
+
+    def _seq_delete(self, work, bodies, rec, cur_face,
+                    deleted_tags, lines):
+        """v142, case S14: sequential pair removal --
+        delete the coaxial cone transition FIRST (its
+        heal extends the skirts up to the round, tangent
+        at the original crease), then retry the round
+        alone: its sharp edge can now terminate on the
+        extended skirt planes at the corner vertex. Last
+        DeleteFace rung before the Blend type. If the
+        cone goes but the round still refuses, the cone
+        stays deleted and Phase 3g counts it (the rebuild
+        finds no restored round and fails honestly)."""
+        _ctag = rec.get("cone_tag")
+        if _ctag is None or _ctag in deleted_tags:
+            return False
+        _cf = None
+        for _bk in bodies:
+            _bb2 = bodies[_bk]
+            if _bb2 is None:
+                continue
+            try:
+                for _bf2 in _bb2.GetFaces():
+                    if _bf2.Tag == _ctag:
+                        _cf = _bf2
+                        break
+            except Exception:
+                pass
+            if _cf is not None:
+                break
+        if _cf is None:
+            lines.append(
+                "圆角 R{0:.3f} | 顺序删除未执行：圆锥"
+                "过渡面未找到（自动适应诊断）".format(
+                    rec["radius"]))
+            return False
+        try:
+            delete_faces(work, [_cf])
+        except Exception as exc:
+            lines.append(
+                "圆角 R{0:.3f} | 圆锥过渡单独删除失败"
+                "（{1}）（自动适应诊断）".format(
+                    rec["radius"], exc))
+            return False
+        deleted_tags.add(_ctag)
+        lines.append(
+            "圆角 R{0:.3f} | 圆锥过渡已单独删除，接着"
+            "重试圆角（自动适应）".format(rec["radius"]))
+        try:
+            delete_faces(work, [cur_face])
+        except Exception as exc:
+            lines.append(
+                "圆角 R{0:.3f} | 圆锥删除后圆角仍删除"
+                "失败（{1}）（自动适应诊断）".format(
+                    rec["radius"], exc))
+            return False
+        deleted_tags.add(rec["face"].Tag)
+        lines.append(
+            "圆角 R{0:.3f} | 圆锥先行删除后，圆角删除"
+            "成功（自动适应）".format(rec["radius"]))
+        return True
+
+    def _cone_present(self, bodies, rec, ctr):
+        """The Phase 3g existence test, centred at ctr:
+        a cone face within tolerance of ctr whose half
+        angle matches the recorded spec."""
+        spec = rec["cone_patch"]
+        _tol = max(0.30, 1.2 * spec["diag"])
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                _faces = _b.GetFaces()
+            except Exception:
+                continue
+            for _f in _faces:
+                _cd = cone_data(self.uf, _f)
+                if _cd is None:
+                    continue
+                if abs(_cd[3] - spec["half"]) > 0.0035:
+                    continue
+                _c = face_center(self.uf, _f)
+                if _c is None:
+                    continue
+                _dd = math.sqrt(sum(
+                    (_c[i] - ctr[i]) ** 2 for i in range(3)))
+                if _dd <= _tol:
+                    return True
+        return False
+
+    def _cone_cut(self, work, bodies, rec, lines):
+        """v141, case S14: regenerate a coaxial cone
+        transition by exact construction (Phase 3g, the
+        cone sibling of _junction_cut). The target cone
+        is the original cone translated by the corner
+        translation T verified in Phase 1.44; it is
+        anchored on the RESTORED round's actual axis
+        (the realised translation is cross-checked
+        against T first). The corner wedge is re-cut
+        with a tapered tube -- an outer frustum minus an
+        inner frustum whose lateral surface IS the
+        target cone -- sectored by the two current skirt
+        planes so the tool touches nothing outside the
+        corner. Every attempt runs under an undo mark,
+        verifies the inner frustum before any boolean
+        and the result after the subtract, and rolls
+        back on any mismatch."""
+        spec = rec["cone_patch"]
+        _T = spec.get("T")
+        # v149: sector-block size factor. A ring cone
+        # PATCH is ~0.11 across while the S14 cone is
+        # ~0.4; the standard blocks' finite extents
+        # clipped the patch tools short of the patch
+        # (v147/v148 field traces: the finished wedge
+        # stopped ~0.01-0.03 before the patch centre
+        # and the subtract reported the tool completely
+        # outside the target). Patch tools get blocks
+        # twice as large in every extent -- every
+        # bounding PLANE stays identical, only the
+        # finite coverage grows.
+        _BS = 2.0 if spec.get("patch") else 1.0
+        _want_c = None
+        if spec["round_ctr"]:
+            _want_c = [spec["round_ctr"][i]
+                       + (_T[i] if _T else 0.0)
+                       for i in range(3)]
+        # v144: with T unknown (ring cone patches, whose
+        # round was offset rather than restored) the
+        # realised translation is measured from the round
+        # itself below; the centre search tolerance is
+        # widened accordingly.
+        _tol_c = 0.35 if _T else 0.45
+        _round_face = None
+        _axis = None
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                _faces = _b.GetFaces()
+            except Exception:
+                continue
+            for _f in _faces:
+                _ft, _rr, _ax = face_kind_radius(
+                    self.uf, _f)
+                if _ft != FT_CYLINDER or _rr is None:
+                    continue
+                if abs(_rr - spec["round_radius"]) > 0.002:
+                    continue
+                _c = face_center(self.uf, _f)
+                if _c is None or _want_c is None:
+                    continue
+                if math.sqrt(sum(
+                        (_c[i] - _want_c[i]) ** 2
+                        for i in range(3))) > _tol_c:
+                    continue
+                _ad = axis_data(self.uf, _f)
+                if _ad is None:
+                    continue
+                _round_face = _f
+                _axis = _ad
+                break
+            if _round_face is not None:
+                break
+        if _round_face is None:
+            # v144 fallback (ring cone patches in
+            # CIRCLE): the coaxial round was OFFSET, so
+            # its radius changed and the exact search
+            # above misses it. Take any cylinder whose
+            # axis line is parallel to and within 0.08
+            # of the original cone axis, centred near
+            # the original round centre -- only its axis
+            # is used (the cone is re-anchored on it).
+            for bk in bodies:
+                _b = bodies[bk]
+                if _b is None:
+                    continue
+                try:
+                    _faces = _b.GetFaces()
+                except Exception:
+                    continue
+                for _f in _faces:
+                    _ft, _rr, _ax = face_kind_radius(
+                        self.uf, _f)
+                    if _ft != FT_CYLINDER:
+                        continue
+                    _ad = axis_data(self.uf, _f)
+                    if _ad is None:
+                        continue
+                    if abs(v_dot(_ad[1],
+                                 spec["axis_dir"])) < 0.999:
+                        continue
+                    if _pt_line_dist(spec["axis_pt"],
+                                     _ad[0],
+                                     _ad[1]) > 0.08:
+                        continue
+                    _c = face_center(self.uf, _f)
+                    if _c is None \
+                            or spec["round_ctr"] is None:
+                        continue
+                    if math.sqrt(sum(
+                            (_c[i] - spec["round_ctr"][i])
+                            ** 2 for i in range(3))) > 0.8:
+                        continue
+                    _round_face = _f
+                    _axis = _ad
+                    break
+                if _round_face is not None:
+                    break
+        if _round_face is None or _axis is None:
+            lines.append(
+                "圆锥精确构造：找不到恢复后的圆角，跳过")
+            return False
+        _P1, _a1 = _axis
+        _a0 = spec["axis_dir"]
+        _A0 = spec["axis_pt"]
+        # The translation realised by the restored
+        # round's axis (its component perpendicular to
+        # the axis) must match the verified T.
+        _d = [_P1[i] - _A0[i] for i in range(3)]
+        _along = v_dot(_d, _a0)
+        _Tact = [_d[i] - _along * _a0[i]
+                 for i in range(3)]
+        if _T is None:
+            # v144: no precomputed translation (ring
+            # cone patch) -- the realised one IS the
+            # anchor translation.
+            _T = list(_Tact)
+        elif math.sqrt(sum((_Tact[i] - _T[i]) ** 2
+                           for i in range(3))) > 0.01:
+            lines.append(
+                "圆锥精确构造：恢复圆角轴线平移与预演"
+                "不符，跳过")
+            return False
+        # Reference point of the target cone: the point
+        # on the new axis at the original reference
+        # point's axial coordinate (radius there stays
+        # r_ref by construction).
+        _sA = v_dot([_A0[i] - _P1[i] for i in range(3)],
+                    _a1)
+        _Ap = [_P1[i] + _sA * _a1[i] for i in range(3)]
+        _w = spec["widen"] * (
+            1.0 if v_dot(_a1, _a0) >= 0 else -1.0)
+        _tan = math.tan(spec["half"])
+
+        def _r(s):
+            return spec["r_ref"] + _w * s * _tan
+
+        _s_lo = spec["s_lo"] - 0.08
+        _s_hi = spec["s_hi"] + 0.08
+        # v147: never extend past the cone's apex. The
+        # ring patches ARE the cone tip (45 deg, arc
+        # R0.05, slant 0.0707 -- the apex sits at the
+        # patch's narrow end), so the blanket 0.08
+        # extension drives _r negative there and the
+        # gate below rejected every ring patch in the
+        # v146 circle run ("锥段参数异常"). Pull an
+        # end in to where _r = 0.004 instead (the tube
+        # then ends a hair past the apex, still inside
+        # the corner).
+        _drds = _w * _tan
+        if abs(_drds) > 1e-9:
+            if _r(_s_lo) < 0.004:
+                _ns = _s_lo + (0.004 - _r(_s_lo)) / _drds
+                if _ns > _s_lo:
+                    _s_lo = _ns
+            if _r(_s_hi) < 0.004:
+                _ns = _s_hi + (0.004 - _r(_s_hi)) / _drds
+                if _ns < _s_hi:
+                    _s_hi = _ns
+        # v154, case C13: for ring cone patches, end
+        # the frustum exactly where the cone surface
+        # crosses the CURRENT round's cylinder (live
+        # radius on the coaxial round face): the new
+        # patch IS the same cone bounded by the current
+        # round (verified from the STEP entities), so
+        # the tool needs neither the v151/v153 s_hi cap
+        # (annulus / sliver) nor the v153 rod. The rim
+        # end is the span end whose radius equals the
+        # round's ORIGINAL radius (spec round_radius);
+        # that end is pulled in to the crossing s_x.
+        if spec.get("patch") and _round_face is not None \
+                and abs(_drds) > 1e-9:
+            _fkr = face_kind_radius(self.uf, _round_face)
+            if _fkr is not None and float(_fkr[1]) > 0.004:
+                _sx = (float(_fkr[1])
+                       - spec["r_ref"]) / _drds
+                _rr0 = spec.get("round_radius")
+                if _rr0 is not None:
+                    _rim_hi = abs(_r(spec["s_hi"]) - _rr0) \
+                        <= abs(_r(spec["s_lo"]) - _rr0)
+                else:
+                    _rim_hi = _sx >= (spec["s_lo"]
+                                      + spec["s_hi"]) / 2.0
+                if _s_lo < _sx < _s_hi:
+                    if _rim_hi:
+                        _s_hi = _sx
+                    else:
+                        _s_lo = _sx
+                    lines.append(
+                        "圆锥精确构造：锥段按当前圆角 "
+                        "R{0:.3f} 交叉截断".format(
+                            float(_fkr[1])))
+        _H = _s_hi - _s_lo
+        if (_H <= (0.005 if spec.get("patch") else 0.05)
+                or _r(_s_lo) <= 0.002
+                or _r(_s_hi) <= 0.002):
+            lines.append(
+                "圆锥精确构造：锥段参数异常，跳过")
+            return False
+        _base_pt = [_Ap[i] + _s_lo * _a1[i]
+                    for i in range(3)]
+        _ctr_new = _Ap
+        if spec["ctr"]:
+            _ctr_new = [spec["ctr"][i] + _T[i]
+                        for i in range(3)]
+        cands = []
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            _bb = body_box(self.uf, _b)
+            if _bb is None:
+                continue
+            if all(_bb[i] - 0.05 <= _Ap[i]
+                   <= _bb[i + 3] + 0.05 for i in range(3)):
+                cands.append(_b)
+        if not cands:
+            cands = [_b for _b in bodies.values()
+                     if _b is not None]
+        sess = NXOpen.Session.GetSession()
+        for tgt in cands:
+            try:
+                n_before = len(tgt.GetFaces())
+            except Exception:
+                continue
+            mark = sess.SetUndoMark(
+                NXOpen.Session.MarkVisibility.Invisible,
+                "LUX cone cut")
+            ok = False
+            why = ""
+            try:
+                inner, _err = _make_cone_body(
+                    work, _base_pt, _a1,
+                    2.0 * _r(_s_lo), 2.0 * _r(_s_hi), _H,
+                    trace=lines)
+                if inner is None:
+                    why = _err or "内锥创建失败"
+                else:
+                    # Verify the inner frustum's cone
+                    # face before any boolean: axis line,
+                    # half angle, radius at its reference
+                    # point.
+ 
