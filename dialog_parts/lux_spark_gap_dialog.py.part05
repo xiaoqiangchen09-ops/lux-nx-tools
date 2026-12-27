@@ -1,4 +1,1285 @@
-builder's Blend delete
+            if _patch:
+                # v148: a SPHERE patch also records its
+                # TRUE centre (face_center is the bbox
+                # centre -- for an octant patch that is
+                # offset from the sphere centre by
+                # ~R/2 per axis). The exact construction
+                # in Phase 3a needs the true centre.
+                _sd = None
+                if rec.get("ftype") == FT_SPHERE:
+                    _sd = sphere_data(self.uf, rec["face"])
+                # v152: record the sphere's tangent
+                # planes NOW, while every original face
+                # is alive. By Phase 3 the side walls
+                # have been offset, which replaces their
+                # faces -- the classification-time tags
+                # are dead and a Phase 3 scan over recs
+                # finds only unmoved planes (the bottom),
+                # as the v148-v151 field runs showed.
+                _splanes = []
+                # v159: _nbrt must exist even when _sd
+                # is None -- the patch branch is also
+                # entered by small non-sphere rounds,
+                # and the v155 recording block sits
+                # inside `if _sd:`. On parts where a
+                # non-sphere patch appears, the append
+                # below raised UnboundLocalError and
+                # killed the whole run (v157/v158
+                # field crash, traceback in the case
+                # log 2026-12-01 17:45).
+                _nbrt = set()
+                _ctr0 = face_center(self.uf, rec["face"])
+                if _sd:
+                    _O0 = _sd[0]
+                    _R0 = rec["radius"]
+
+                    def _cap_scan(_strict):
+                        _found = {}
+                        for _tg2, _rc2 in recs.items():
+                            if _tg2 == rec["face"].Tag:
+                                continue
+                            _pl = plane_of(
+                                self.uf, _rc2["face"])
+                            if _pl is None:
+                                continue
+                            _s2 = v_dot(
+                                [_O0[i] - _pl[0][i]
+                                 for i in range(3)],
+                                _pl[1])
+                            if abs(abs(_s2) - _R0) > 0.02:
+                                continue
+                            if _strict:
+                                _ft2 = [
+                                    _O0[i]
+                                    - _s2 * _pl[1][i]
+                                    for i in range(3)]
+                                _fb2 = face_box(
+                                    self.uf, _rc2["face"])
+                                if _fb2 is None:
+                                    continue
+                                if not all(
+                                        _fb2[i] - 0.06
+                                        <= _ft2[i]
+                                        <= _fb2[i + 3] + 0.06
+                                        for i in range(3)):
+                                    continue
+                                if _ctr0 is not None and \
+                                        math.sqrt(sum(
+                                            (_ft2[i]
+                                             - _ctr0[i]) ** 2
+                                            for i in
+                                            range(3))) > max(
+                                                0.13,
+                                                1.3 * _R0):
+                                    continue
+                            _dup = False
+                            for _ex in _found.values():
+                                if abs(v_dot(
+                                        _ex[1], _pl[1])) \
+                                        > 0.999 and abs(
+                                            _ex[2]
+                                            - _s2) < 0.01:
+                                    _dup = True
+                                    break
+                            if _dup:
+                                continue
+                            _found[_tg2] = (
+                                _pl[0], _pl[1], _s2,
+                                face_center(
+                                    self.uf,
+                                    _rc2["face"]))
+                        return _found
+
+                    _spf = _cap_scan(True)
+                    if len(_spf) < 3:
+                        _spr = _cap_scan(False)
+                        if len(_spr) > len(_spf):
+                            _spf = _spr
+                    _splanes = list(_spf.values())
+                    # v155: record ALL edge-adjacent face
+                    # tags. ranked_neighbours (nbrs_by_tag)
+                    # EXCLUDES round-kind neighbours by
+                    # design, so the v153/v154 spec-rod
+                    # scan over nbrs_by_tag never saw the
+                    # ball's round neighbours (only 1 rod
+                    # was built in the v154 field run and
+                    # the X-round / bspline blends then
+                    # failed on the unprotected pocket).
+                    _nbrt = set()
+                    try:
+                        _bedges = rec["face"].GetEdges()
+                    except Exception:
+                        _bedges = []
+                    # v156: per-edge try. The ball's
+                    # degenerate pole edge can make
+                    # edge_face_tags raise; the v155
+                    # single outer try then threw away
+                    # every neighbour collected, the
+                    # scan fell back to ranked
+                    # neighbours (which exclude rounds)
+                    # and again built only 1 rod.
+                    for _e in _bedges:
+                        try:
+                            for _tg in edge_face_tags(
+                                    self.uf, _e):
+                                _nbrt.add(_tg)
+                        except Exception:
+                            continue
+                specs.append({
+                    "pair": None,
+                    "radius": rec["radius"],
+                    "center": _ctr0,
+                    "ball": True,
+                    "tag": rec["face"].Tag,
+                    "win": _win,
+                    "axis_pt": _face_axis_pt(rec["face"]),
+                    "sph_ctr": (_sd[0] if _sd else None),
+                    "sph_planes": _splanes,
+                    "nbr_tags": list(_nbrt)})
+                continue
+            ranked = ranked_neighbours(self.uf, rec["face"],
+                                       face_by_tag, recs)
+            # v191 (case S15): the axis is computed for
+            # EVERY round spec, pair-form and patch-form
+            # alike (it used to be pair-only). The claim
+            # stages' axis-line gate needs it on the
+            # patch-form rim segments.
+            _ax156 = None
+            try:
+                _fd = self.uf.Modeling.AskFaceData(
+                    rec["face"].Tag)
+                if int(_fd[0]) in (16, 17, 19):
+                    _ax156 = [float(_fd[2][0]),
+                              float(_fd[2][1]),
+                              float(_fd[2][2])]
+                    _ln = math.sqrt(sum(
+                        _c * _c for _c in _ax156))
+                    if _ln > 1e-9:
+                        _ax156 = [_c / _ln
+                                  for _c in _ax156]
+                    else:
+                        _ax156 = None
+            except Exception:
+                _ax156 = None
+            if _ax156 is None:
+                try:
+                    _ax156 = blend_axis_fit(
+                        self.uf, rec["face"],
+                        rec["radius"])
+                except Exception:
+                    _ax156 = None
+            if len(ranked) >= 2:
+                a, b = ranked[0][0], ranked[1][0]
+                # v156: record the pair walls' plane
+                # normals and the round's own axis NOW,
+                # while every original face is alive.
+                # _sphere_cut's rod scan needs them at
+                # Phase 3, when the walls have been
+                # offset (their faces replaced) and the
+                # round itself deleted -- the same
+                # dead-face trap as the sphere's tangent
+                # planes (v152). Directions survive the
+                # offset unchanged.
+                _pn156 = []
+                for _ptg in (a, b):
+                    _prc = recs.get(_ptg)
+                    _ppl = (plane_of(self.uf,
+                                     _prc["face"])
+                            if _prc else None)
+                    _pn156.append(
+                        list(_ppl[1]) if _ppl else None)
+                specs.append({
+                    "pair": (a, b),
+                    "pair_normals": _pn156,
+                    "axis_dir": _ax156,
+                    "axis_pt": _face_axis_pt(rec["face"]),
+                    "radius": rec["radius"],
+                    "center": face_center(self.uf,
+                                          rec["face"]),
+                    "ball": False,
+                    "tag": rec["face"].Tag,
+                    "win": _win})
+            else:
+                specs.append({
+                    "pair": None,
+                    "radius": rec["radius"],
+                    "axis_dir": _ax156,
+                    "axis_pt": _face_axis_pt(rec["face"]),
+                    "center": face_center(self.uf,
+                                          rec["face"]),
+                    "ball": False,
+                    "tag": rec["face"].Tag,
+                    "win": _win})
+        # Snapshot every original edge (face-tag pair +
+        # midpoint) and every round's footprint BEFORE
+        # anything is deleted. Phase 3a selects restore
+        # edges by provenance: the restored set must be
+        # exactly the original rounds' edges -- no more,
+        # no fewer (user's rule, 2026-11-19, after his
+        # parametric inspection showed one extra slanted
+        # edge selected and the corner arc segments of
+        # the vertical rounds missing).
+        orig_edges = []
+        _seen_et = set()
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                _faces = _b.GetFaces()
+            except Exception:
+                continue
+            for _f in _faces:
+                try:
+                    _edges = _f.GetEdges()
+                except Exception:
+                    continue
+                for _e in _edges:
+                    if _e.Tag in _seen_et:
+                        continue
+                    _seen_et.add(_e.Tag)
+                    _tags = edge_face_tags(self.uf, _e)
+                    if len(_tags) != 2:
+                        continue
+                    _mid = edge_midpoint(_e)
+                    if _mid is None:
+                        continue
+                    try:
+                        _verts = [(float(v.X), float(v.Y),
+                                   float(v.Z))
+                                  for v in _e.GetVertices()]
+                    except Exception:
+                        _verts = None
+                    orig_edges.append(
+                        ((min(_tags), max(_tags)), _mid,
+                         _verts))
+        footprints_all = []
+        nbrs_by_tag = {}
+        for rec in round_recs:
+            nbrs = set()
+            try:
+                for _e in rec["face"].GetEdges():
+                    for _t in edge_face_tags(self.uf, _e):
+                        if _t != rec["face"].Tag:
+                            nbrs.add(_t)
+            except Exception:
+                pass
+            nbrs_by_tag[rec["face"].Tag] = nbrs
+        for rec in round_recs:
+            fb = face_box(self.uf, rec["face"])
+            if fb is None:
+                continue
+            diag = math.sqrt(sum(
+                (fb[3 + i] - fb[i]) ** 2 for i in range(3)))
+            patch = (rec.get("ftype") == FT_SPHERE
+                     or diag <= max(
+                         COND["patch_diag_min"], COND["patch_diag_factor"] * rec["radius"]))
+            nbrs = nbrs_by_tag.get(rec["face"].Tag, set())
+            allowed = set(nbrs)
+            if patch:
+                # A corner patch's own segment can border
+                # a face the patch itself never touched --
+                # e.g. the arc between the level's top face
+                # and the kept side round: the top face
+                # touched the patch's neighbouring
+                # cylinders. Allow neighbours of the
+                # patch's round neighbours as well.
+                for _t in nbrs:
+                    if _t in nbrs_by_tag:
+                        allowed |= nbrs_by_tag[_t]
+            footprints_all.append({
+                "tag": rec["face"].Tag,
+                "radius": rec["radius"],
+                "center": face_center(self.uf, rec["face"]),
+                # A round's replacement edge hugs the round
+                # (within ~0.75R of its centre). The old
+                # bbox window spanned millimetres on long
+                # cylinders and swallowed unrelated edges
+                # half a millimetre away (the kept step
+                # rounds' lower boundary edges, v55).
+                "win": max(0.3, 0.75 * rec["radius"]),
+                # The v55 footprint window (bbox
+                # half-diagonal + 0.3), kept for the
+                # v55-parameter fallback in Phase 3a.
+                "win55": diag / 2.0 + 0.3,
+                "patch": patch,
+                "allowed": allowed,
+                "claimed": 0})
+        deleted_rounds = 0
+        kept_rounds = []
+        kept_chamfers = []
+        chamfer_recs = [recs[t] for t in recs
+                        if recs[t].get("kind") == "chamfer"]
+        cone_recs = []
+        # ---- Phase 1.44 (v141, case S14): a cone face
+        # coaxial under a corner round -- the transition
+        # where the round's vertical corner flares into
+        # the drafted skirt (NEW-04 east foot: an R0.050
+        # round over a 5.71 deg cone on the same axis).
+        # Neither DeleteFace type can heal the round
+        # while the cone is present (the extended walls'
+        # edge has no surface to terminate on), and
+        # offsetting the cone while the round is kept
+        # fails the same way. The pair is therefore
+        # deleted TOGETHER (the heal then closes with
+        # planes only) and the cone is rebuilt exactly
+        # in Phase 3g. Engagement is never loose pattern
+        # matching: the exactness invariant is VERIFIED
+        # from the recorded data -- with T the corner's
+        # translation (solved from the round's two pair
+        # walls: T.n_w = -d_w and T.axis = 0), every
+        # neighbour plane P of the cone must satisfy
+        # (shift_P - T).n_P = 0, i.e. relative to the
+        # translated cone the plane only slides within
+        # itself, so tangency is preserved exactly and
+        # the scaled cone IS the original cone translated
+        # by T. SQUARE_NEW only (circle offsets the pair
+        # together and needs none of this).
+        if mode == "SQUARE_NEW":
+            _cham_tags = set()
+            for _r in chamfer_recs:
+                _cham_tags.add(_r["face"].Tag)
+            _round_by_tag = {}
+            for _r in round_recs:
+                _round_by_tag[_r["face"].Tag] = _r
+
+            def _solve3(r1, b1, r2, b2, r3, b3):
+                _c23 = cross(r2, r3)
+                _det = v_dot(r1, _c23)
+                if abs(_det) < 1e-9:
+                    return None
+                _c31 = cross(r3, r1)
+                _c12 = cross(r1, r2)
+                return [(b1 * _c23[i] + b2 * _c31[i]
+                         + b3 * _c12[i]) / _det
+                        for i in range(3)]
+
+            def _cone_spec(rec):
+                try:
+                    _cd = cone_data(self.uf, rec["face"])
+                    if _cd is None:
+                        return None
+                    _apt, _adir, _rref, _half = _cd
+                    if _half > 0.44 or _half < 0.005:
+                        return None
+                    _fb = face_box(self.uf, rec["face"])
+                    if _fb is None:
+                        return None
+                    _dg = math.sqrt(sum(
+                        (_fb[3 + i] - _fb[i]) ** 2
+                        for i in range(3)))
+                    if _dg > 0.75:
+                        return None
+                    _sspan = []
+                    for _ci in (0, 1):
+                        for _cj in (0, 1):
+                            for _ck in (0, 1):
+                                _cp = [
+                                    _fb[0] + (_fb[3]
+                                              - _fb[0])
+                                    * _ci,
+                                    _fb[1] + (_fb[4]
+                                              - _fb[1])
+                                    * _cj,
+                                    _fb[2] + (_fb[5]
+                                              - _fb[2])
+                                    * _ck]
+                                _sspan.append(v_dot(
+                                    [_cp[i] - _apt[i]
+                                     for i in range(3)],
+                                    _adir))
+                    _ntags = set()
+                    for _e in rec["face"].GetEdges():
+                        for _t in edge_face_tags(
+                                self.uf, _e):
+                            _ntags.add(_t)
+                    _ntags.discard(rec["face"].Tag)
+                    if not _ntags or len(_ntags) > 6:
+                        return None
+                    if any(_t in _cham_tags
+                           for _t in _ntags):
+                        return None
+                    _rn = [_round_by_tag[_t]
+                           for _t in _ntags
+                           if _t in _round_by_tag]
+                    if len(_rn) != 1:
+                        return None
+                    _rrec = _rn[0]
+                    if _rrec.get("ftype") != FT_CYLINDER:
+                        return None
+                    if "cone_tag" in _rrec:
+                        return None
+                    _planes = []
+                    for _t in _ntags:
+                        if _t == _rrec["face"].Tag:
+                            continue
+                        _nr = recs.get(_t)
+                        if (_nr is None or _nr.get(
+                                "ftype") != FT_PLANE):
+                            return None
+                        _planes.append(_nr)
+                    if len(_planes) < 2:
+                        return None
+                    _rd = axis_data(self.uf,
+                                    _rrec["face"])
+                    if _rd is None:
+                        return None
+                    _rpt, _rdir = _rd
+                    if abs(v_dot(_adir, _rdir)) < 0.99996:
+                        return None
+                    if _pt_line_dist(_apt, _rpt,
+                                     _rdir) > 0.01:
+                        return None
+                    if _pt_line_dist(_rpt, _apt,
+                                     _adir) > 0.01:
+                        return None
+                    # Widening direction + half-angle
+                    # cross-check from sampled points
+                    # (AskFaceProps, the blend_axis_fit
+                    # pattern): the radius must grow
+                    # linearly along the axis with slope
+                    # tan(half).
+                    _tan = math.tan(_half)
+                    _uv = self.uf.Modeling.AskFaceUvMinmax(
+                        rec["face"].Tag)
+                    _ss = []
+                    for _fi in (0.25, 0.5, 0.75):
+                        for _fj in (0.25, 0.5, 0.75):
+                            _u = (float(_uv[0]) + (
+                                float(_uv[1])
+                                - float(_uv[0])) * _fi)
+                            _v = (float(_uv[2]) + (
+                                float(_uv[3])
+                                - float(_uv[2])) * _fj)
+                            _res = self.uf.Modeling.\
+                                AskFaceProps(
+                                    rec["face"].Tag,
+                                    [_u, _v])
+                            _p = [float(_res[0][0]),
+                                  float(_res[0][1]),
+                                  float(_res[0][2])]
+                            _rel = [_p[i] - _apt[i]
+                                    for i in range(3)]
+                            _s = v_dot(_rel, _adir)
+                            _rad = [_rel[i]
+                                    - _s * _adir[i]
+                                    for i in range(3)]
+                            _ss.append((
+                                _s, math.sqrt(sum(
+                                    c * c for c in _rad))))
+                    _smin = min(_ss, key=lambda q: q[0])
+                    _smax = max(_ss, key=lambda q: q[0])
+                    if _smax[0] - _smin[0] <= 0.01:
+                        return None
+                    _slope = ((_smax[1] - _smin[1])
+                              / (_smax[0] - _smin[0]))
+                    if (abs(abs(_slope) - _tan)
+                            > 0.02 * _tan + 0.002):
+                        return None
+                    _widen = 1.0 if _slope > 0 else -1.0
+                    # Corner translation T from the
+                    # round's two pair walls.
+                    _ranked = ranked_neighbours(
+                        self.uf, _rrec["face"],
+                        face_by_tag, recs)
+                    if len(_ranked) < 2:
+                        return None
+                    _walls = []
+                    for _wi in (0, 1):
+                        _wr = recs.get(_ranked[_wi][0])
+                        if (_wr is None or _wr.get(
+                                "ftype") != FT_PLANE):
+                            return None
+                        _walls.append((
+                            face_normal(self.uf,
+                                        _wr["face"]),
+                            _wr.get("d", 0.0)))
+                    _T = _solve3(
+                        _walls[0][0], -_walls[0][1],
+                        _walls[1][0], -_walls[1][1],
+                        _adir, 0.0)
+                    if _T is None:
+                        return None
+                    # The exactness invariant on every
+                    # neighbour plane of the cone.
+                    _skirts = []
+                    for _nr in _planes:
+                        _pn = face_normal(
+                            self.uf, _nr["face"])
+                        _sh = [-_nr.get("d", 0.0)
+                               * _pn[i] for i in range(3)]
+                        _res = abs(v_dot(
+                            [_sh[i] - _T[i]
+                             for i in range(3)], _pn))
+                        if _res > 1e-4:
+                            return None
+                        if abs(v_dot(_pn, _adir)) < 0.9:
+                            _pc = face_center(
+                                self.uf, _nr["face"])
+                            if _pc is None:
+                                return None
+                            _skirts.append((_pc, _pn))
+                    if not _skirts:
+                        return None
+                    return {
+                        "round_tag": _rrec["face"].Tag,
+                        "axis_pt": _apt, "axis_dir": _adir,
+                        "r_ref": _rref, "half": _half,
+                        "widen": _widen, "T": _T,
+                        "s_lo": min(_sspan),
+                        "s_hi": max(_sspan),
+                        "ctr": face_center(
+                            self.uf, rec["face"]),
+                        "diag": _dg,
+                        "round_ctr": face_center(
+                            self.uf, _rrec["face"]),
+                        "round_radius": _rrec["radius"],
+                        "skirts": _skirts,
+                        "_rrec": _rrec}
+                except Exception:
+                    return None
+
+            for tag in recs:
+                rec = recs[tag]
+                if rec.get("ftype") != FT_CONE:
+                    continue
+                if rec.get("kind") != "offset":
+                    continue
+                _spec = _cone_spec(rec)
+                if _spec is None:
+                    continue
+                _rrec = _spec.pop("_rrec")
+                rec["cone_patch"] = _spec
+                _rrec["cone_tag"] = tag
+                cone_recs.append(rec)
+                lines.append(
+                    "圆锥过渡 半角 {0:.2f}° | 与圆角 "
+                    "R{1:.3f} 同轴（判定为圆角的圆锥"
+                    "过渡，成组删除、精确重建）| 中心 "
+                    "{2}".format(
+                        math.degrees(_spec["half"]),
+                        _rrec["radius"],
+                        ("{0:.2f}, {1:.2f}, {2:.2f}"
+                         .format(_spec["ctr"][0],
+                                 _spec["ctr"][1],
+                                 _spec["ctr"][2]))
+                        if _spec["ctr"] else "-"))
+        # ---- Phase 1.45 (v109, case S9; user rule
+        # 2026-11-28: analyse first whether a corner
+        # face is a CHAMFER feature or a slanted face --
+        # a chamfer feature takes the chamfer method):
+        # a micro face at a corner touching at least
+        # two chamfers is a corner patch of that
+        # chamfer ring (a hand chamfer around the whole
+        # ring regenerates it -- user verified manually
+        # 2026-11-28). It is NOT a slanted face: never
+        # offset it; Phase 3b harvests the ring edges
+        # around it into the grouped chamfer, and
+        # Phase 3e verifies the regeneration.
+        # SQUARE_NEW and CIRCLE (v141, case C13: in
+        # circle the patches used to be offset as
+        # ordinary faces, which displaced every ring
+        # corner they belong to; the offline candidate
+        # check on the circle regression part CC145
+        # finds zero candidates there, so enabling the
+        # judgement for circle changes nothing on it).
+        ring_patches = []
+        if mode in ("SQUARE_NEW", "CIRCLE"):
+            _cham_by_tag = {}
+            for _r in chamfer_recs:
+                _cham_by_tag[_r["face"].Tag] = _r
+            for tag in recs:
+                rec = recs[tag]
+                if rec.get("kind") != "offset":
+                    continue
+                if rec.get("d", 0.0) < MIN_D:
+                    continue
+                _fb = face_box(self.uf, rec["face"])
+                if _fb is None:
+                    continue
+                _dg = math.sqrt(sum(
+                    (_fb[3 + i] - _fb[i]) ** 2
+                    for i in range(3)))
+                if _dg > 0.35:
+                    continue
+                _ntags = set()
+                try:
+                    for _e in rec["face"].GetEdges():
+                        for _t in edge_face_tags(
+                                self.uf, _e):
+                            _ntags.add(_t)
+                except Exception:
+                    _ntags = set()
+                _chams = [_cham_by_tag[_t] for _t in _ntags
+                          if _t in _cham_by_tag]
+                if len(_chams) < 2:
+                    continue
+                _legs = {}
+                for _cr in _chams:
+                    _lg = round(_cr["chamfer"]["leg"], 3)
+                    _legs[_lg] = _legs.get(_lg, 0) + 1
+                _leg = max(_legs, key=lambda k: _legs[k])
+                _base = None
+                for _cr in _chams:
+                    for _pt in _cr["chamfer"]["pair"]:
+                        _pr = recs.get(_pt)
+                        if (_pr is not None
+                                and _pr.get("nl") is not None
+                                and abs(_pr["nl"][2]) > 0.9):
+                            _base = _pt
+                            break
+                    if _base is not None:
+                        break
+                if _base is None:
+                    continue
+                rec["ring_patch"] = _leg
+                rec["ring_chain"] = any(
+                    _cr["chamfer"].get("chain")
+                    for _cr in _chams)
+                rec["ring_chain_planes"] = []
+                for _cr in _chams:
+                    if not _cr["chamfer"].get("chain"):
+                        continue
+                    _pl = plane_of(self.uf, _cr["face"])
+                    if _pl is None:
+                        continue
+                    rec["ring_chain_planes"].append(
+                        (_pl[1], face_center(
+                            self.uf, _cr["face"])))
+                rec["ring_ctr"] = face_center(
+                    self.uf, rec["face"])
+                rec["ring_diag"] = _dg
+                rec["ring_base"] = _base
+                # v136, case S12: ring_rims keeps ONLY
+                # the rim-band chamfers -- those whose
+                # pair contains the ring base. A patch
+                # can also touch VERTICAL chamfers (the
+                # tall post's facets 75/78 touch its
+                # full-height corner chamfers 67/68,
+                # whose pair is wall+wall). Counting
+                # those let the Phase 3b harvest gate
+                # pass in the SIDE group, one group
+                # before the rim band restores: the
+                # harvest appended the post's long foot
+                # edges into the vertical chamfers' call
+                # and the feature wrecked the post (one
+                # giant cone, walls eaten, the restored
+                # round cut to a stub). The band chamfers
+                # are the ones the corner solution forms
+                # against; the gate must wait for them.
+                rec["ring_rims"] = [
+                    _cr["face"].Tag for _cr in _chams
+                    if _base in _cr["chamfer"]["pair"]]
+                rec["ring_plane"] = plane_of(
+                    self.uf, rec["face"])
+                # v123, case S10: record the exact
+                # construction data for this patch -- the
+                # original planes of its two (non-chain)
+                # rim chamfers and of the base, the rims'
+                # wall planes, and the triple point where
+                # the two rim planes meet the base plane.
+                # Phase 3f recomputes the patch plane from
+                # the CURRENT neighbour planes when the
+                # grouped chamfer does not regenerate it.
+                rec["ring_geo"] = None
+                _rims = []
+                for _cr in _chams:
+                    if _cr["chamfer"].get("chain"):
+                        continue
+                    _rp = plane_of(self.uf, _cr["face"])
+                    if _rp is None:
+                        continue
+                    _wp = None
+                    for _pt in _cr["chamfer"]["pair"]:
+                        if _pt == _base:
+                            continue
+                        _wr = recs.get(_pt)
+                        if _wr is not None:
+                            _wp = plane_of(
+                                self.uf, _wr["face"])
+                        break
+                    _rims.append((_rp, face_center(
+                        self.uf, _cr["face"]), _wp))
+                _bp = plane_of(
+                    self.uf, recs[_base]["face"])
+                if len(_rims) >= 2 and _bp is not None:
+                    _v4 = _triple_point(
+                        _rims[0][0], _rims[1][0], _bp)
+                    if _v4 is not None:
+                        rec["ring_geo"] = {
+                            "rims": [(_rims[0][0],
+                                      _rims[0][1]),
+                                     (_rims[1][0],
+                                      _rims[1][1])],
+                            "walls": [_rims[0][2],
+                                      _rims[1][2]],
+                            "base": _bp,
+                            "v4": _v4}
+                ring_patches.append(rec)
+            if ring_patches:
+                lines.append(
+                    "倒角圈过渡块：{0} 个（判定为倒角"
+                    "特征，随整圈倒角成组恢复，不按斜面"
+                    "偏置）".format(len(ring_patches)))
+
+        # ---- v144, case C13: record exact-construction
+        # data for CONE ring patches. A cone patch is
+        # the corner solution between its coaxial round
+        # and its two neighbouring plane patches; when
+        # those neighbours are themselves rebuilt late
+        # (Phase 3f), the patch never re-forms (circle
+        # runs 2026-11-30/12-01: the two north cones
+        # stayed missing through v141-v143). Phase 3g
+        # rebuilds it with _cone_cut, anchored on the
+        # coaxial round's current axis.
+        for rec in ring_patches:
+            if rec.get("ftype") != FT_CONE:
+                continue
+            _c_ctr = face_center(self.uf, rec["face"])
+            _c_str = ("{0:.2f}, {1:.2f}, {2:.2f}".format(
+                _c_ctr[0], _c_ctr[1], _c_ctr[2])
+                if _c_ctr else "-")
+            try:
+                _cd = cone_data(self.uf, rec["face"])
+            except Exception:
+                _cd = None
+            if _cd is None:
+                lines.append(
+                    "圆锥过渡块规格未记录（中心 {0}：读不到"
+                    "锥面数据）".format(_c_str))
+                continue
+            _cpt, _cdir, _cr, _chalf = _cd
+            _fb = face_box(self.uf, rec["face"])
+            if _fb is None:
+                continue
+            _ss = []
+            for _cx in (_fb[0], _fb[3]):
+                for _cy in (_fb[1], _fb[4]):
+                    for _cz in (_fb[2], _fb[5]):
+                        _ss.append(v_dot(
+                            [_cx - _cpt[0], _cy - _cpt[1],
+                             _cz - _cpt[2]], _cdir))
+            _smp = []
+            try:
+                for _e in rec["face"].GetEdges():
+                    _mp = edge_midpoint(_e)
+                    if _mp is not None:
+                        _smp.append(_mp)
+                    try:
+                        for _vx in _e.GetVertices():
+                            _smp.append([_vx.X, _vx.Y,
+                                         _vx.Z])
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            _widen = None
+            if len(_smp) >= 2:
+                _pr = []
+                for _p in _smp:
+                    _s = v_dot([_p[i] - _cpt[i]
+                                for i in range(3)], _cdir)
+                    _rad = math.sqrt(max(0.0, sum(
+                        (_p[i] - _cpt[i]) ** 2
+                        for i in range(3)) - _s * _s))
+                    _pr.append((_s, _rad))
+                _pr.sort()
+                if abs(_pr[-1][0] - _pr[0][0]) > 1e-6:
+                    _widen = 1.0 if _pr[-1][1] \
+                        >= _pr[0][1] else -1.0
+            if _widen is None:
+                lines.append(
+                    "圆锥过渡块规格未记录（中心 {0}：展宽"
+                    "方向判不出）".format(_c_str))
+                continue
+            _ntags = set()
+            try:
+                for _e in rec["face"].GetEdges():
+                    for _t in edge_face_tags(self.uf, _e):
+                        if _t != rec["face"].Tag:
+                            _ntags.add(_t)
+            except Exception:
+                pass
+            _patch_tags = set(
+                _r["face"].Tag for _r in ring_patches)
+            _skirts = []
+            _round = None
+            for _t in _ntags:
+                _nr = recs.get(_t)
+                if _nr is None:
+                    continue
+                if _t in _patch_tags \
+                        and _nr.get("ftype") == FT_PLANE:
+                    _pl = plane_of(self.uf, _nr["face"])
+                    if _pl is not None:
+                        _skirts.append((
+                            face_center(self.uf,
+                                        _nr["face"]),
+                            _pl[1]))
+                elif _nr.get("ftype") == FT_CYLINDER \
+                        and _nr.get("radius") is not None:
+                    # v146: do not gate on kind ==
+                    # "round" -- in CIRCLE the coaxial
+                    # ring rounds are offset-class faces
+                    # (classification: 侧边→偏置缩放,
+                    # field log 2026-12-01 00:56), so
+                    # v144/v145 found no anchor round
+                    # and recorded no spec at all.
+                    _ad = axis_data(self.uf, _nr["face"])
+                    if _ad is not None \
+                            and abs(v_dot(_ad[1], _cdir)) \
+                            > 0.999 \
+                            and _pt_line_dist(
+                                _cpt, _ad[0],
+                                _ad[1]) < 0.05:
+                        _round = _nr
+            # v145: v144's capture failed SILENTLY for
+            # both north cone patches (field log
+            # 2026-12-01 00:32: no spec recorded, the
+            # patches fell back to the Phase 3e failure).
+            # Fallback pass: a plane neighbour serves as
+            # a skirt whether or not it is itself a ring
+            # patch, and the patch's (single) adjacent
+            # round serves as the anchor when the strict
+            # coaxial test missed it. Every outcome is
+            # traced -- a silent skip is how v144 lost
+            # a whole run's diagnosis.
+            _fb_used = False
+            if len(_skirts) != 2 or _round is None:
+                _fb_used = True
+                for _t in _ntags:
+                    _nr = recs.get(_t)
+                    if _nr is None:
+                        continue
+                    if len(_skirts) < 2 \
+                            and _nr.get("ftype") == FT_PLANE:
+                        _pl = plane_of(self.uf,
+                                       _nr["face"])
+                        if _pl is not None and not any(
+                                abs(v_dot(_pl[1], _s[1]))
+                                > 0.999 for _s in _skirts):
+                            _skirts.append((
+                                face_center(
+                                    self.uf,
+                                    _nr["face"]),
+                                _pl[1]))
+                    if _round is None \
+                            and _nr.get("ftype") \
+                            == FT_CYLINDER \
+                            and _nr.get("radius") is not None:
+                        _round = _nr
+            if len(_skirts) != 2 or _round is None:
+                lines.append(
+                    "圆锥过渡块规格未记录（中心 {0}：平面"
+                    "邻面 {1} 个、圆角 {2}）".format(
+                        _c_str,
+                        len(_skirts),
+                        "有" if _round is not None
+                        else "无"))
+                continue
+            lines.append(
+                "圆锥过渡块规格已记录（中心 {0}{1}）"
+                .format(_c_str,
+                        "，采宽松匹配" if _fb_used
+                        else ""))
+            # v148: the patch's angular sector around
+            # its axis, from its own vertices (the two
+            # extreme radial directions). _cone_cut's
+            # radial sector blocks are derived from the
+            # skirt normals, which degenerates when a
+            # skirt is the bottom plane (its normal is
+            # parallel to the axis) -- the ring patches'
+            # neighbour structure. The vertex sector is
+            # the patch's true boundary.
+            _vdirs = []
+            try:
+                for _vx in rec["face"].GetVertices():
+                    _vp = [_vx.X, _vx.Y, _vx.Z]
+                    _rel = [_vp[i] - _cpt[i]
+                            for i in range(3)]
+                    _axd = v_dot(_rel, _cdir)
+                    _perp = [_rel[i] - _axd * _cdir[i]
+                             for i in range(3)]
+                    _lp = math.sqrt(sum(
+                        _x * _x for _x in _perp))
+                    if _lp > 0.01:
+                        _vdirs.append([_x / _lp
+                                       for _x in _perp])
+            except Exception:
+                _vdirs = []
+            _sector = None
+            if len(_vdirs) >= 2:
+                _bp2 = None
+                _ba = -2.0
+                for _i2 in range(len(_vdirs)):
+                    for _j2 in range(_i2 + 1,
+                                      len(_vdirs)):
+                        _ca = v_dot(_vdirs[_i2],
+                                    _vdirs[_j2])
+                        if _ca < _ba:
+                            _ba = _ca
+                            _bp2 = (_vdirs[_i2],
+                                    _vdirs[_j2])
+                if _bp2 is not None and _ba < 0.999:
+                    _sector = [list(_bp2[0]),
+                               list(_bp2[1])]
+            rec["ring_cone"] = {
+                "axis_pt": list(_cpt),
+                "axis_dir": list(_cdir),
+                "r_ref": _cr, "half": _chalf,
+                "widen": _widen,
+                "s_lo": min(_ss), "s_hi": max(_ss),
+                "skirts": _skirts,
+                "sector": _sector,
+                "patch": True,
+                "round_ctr": face_center(
+                    self.uf, _round["face"]),
+                "round_radius": _round["radius"],
+                "ctr": face_center(self.uf, rec["face"]),
+                "diag": rec["ring_diag"],
+                "T": None}
+
+        # ---- Phase 1.5 (v106, case S9; user ruling
+        # 2026-11-28, option c): micro transition faces
+        # sandwiched between delete+restore features are
+        # offset BEFORE anything is deleted, then the
+        # features are deleted and restored as usual. On
+        # PM261073-M05-NEW-02 two slanted facets (0.011 /
+        # 0.005 mm^2) at a boss's bottom-rim corner were
+        # swallowed by the DeleteFace heal while their
+        # neighbouring rim chamfers were deleted, and
+        # then failed the main offset ("missing face").
+        # A candidate is an ordinary offset face with a
+        # tiny footprint (bbox diagonal <= 0.35 mm) and
+        # at least two feature neighbours. SQUARE_NEW
+        # only. A face whose pre-offset fails keeps its
+        # normal turn in Phase 2.
+        pre_done_recs = []
+        if mode == "SQUARE_NEW":
+            _feat_tags = set()
+            for _r in round_recs + chamfer_recs:
+                _feat_tags.add(_r["face"].Tag)
+            for tag in recs:
+                rec = recs[tag]
+                if "ring_patch" in rec:
+                    continue
+                if rec.get("kind") != "offset":
+                    continue
+                if rec.get("d", 0.0) < MIN_D:
+                    continue
+                _fb = face_box(self.uf, rec["face"])
+                if _fb is None:
+                    continue
+                _dg = math.sqrt(sum(
+                    (_fb[3 + i] - _fb[i]) ** 2
+                    for i in range(3)))
+                if _dg > 0.35:
+                    continue
+                _nf = 0
+                try:
+                    _ntags = set()
+                    for _e in rec["face"].GetEdges():
+                        for _t in edge_face_tags(
+                                self.uf, _e):
+                            _ntags.add(_t)
+                    _nf = sum(1 for _t in _ntags
+                              if _t in _feat_tags)
+                except Exception:
+                    _nf = 0
+                if _nf < 2:
+                    continue
+                rec["pre_ctr"] = face_center(
+                    self.uf, rec["face"])
+                try:
+                    offset_group(work, [rec["face"]],
+                                 rec["d"])
+                    rec["pre_done"] = True
+                    pre_done_recs.append(rec)
+                except Exception as exc:
+                    lines.append(
+                        "微小过渡面先行偏置失败（{0}），"
+                        "留待主偏置".format(exc))
+            if pre_done_recs:
+                lines.append(
+                    "微小过渡面先行偏置：{0} 个面"
+                    "（先偏置，再删倒角/圆角）".format(
+                        len(pre_done_recs)))
+        # v172 (case C14): cluster filler faces -- B-surface
+        # patches that fit neither plane, cylinder nor
+        # sphere (corner fillers between rounds). The
+        # user's manual delete took them with the rounds
+        # (PM241249-B05 faces 22/30); a corner-centre patch
+        # (3+ plane neighbours -- that part's ball patch)
+        # stays and offsets with the body. A filler has no
+        # radius: it is deleted with the features, and its
+        # site is covered by the neighbouring rounds'
+        # tangent-chain blends in Phase 3. CIRCLE only.
+        filler_recs = []
+        if mode == "CIRCLE":
+            _del_tags = set()
+            for _r in (round_recs + chamfer_recs
+                       + cone_recs):
+                try:
+                    _del_tags.add(_r["face"].Tag)
+                except Exception:
+                    pass
+            for _tag in recs:
+                _r = recs[_tag]
+                if not _r.get("unrecognized"):
+                    continue
+                if "ring_patch" in _r or "cone_patch" in _r:
+                    continue
+                _ntags = set()
+                try:
+                    for _e in _r["face"].GetEdges():
+                        for _t in edge_face_tags(self.uf, _e):
+                            _ntags.add(_t)
+                except Exception:
+                    continue
+                if not (_ntags & _del_tags):
+                    continue
+                _npl = 0
+                for _t in _ntags:
+                    _nf = face_by_tag.get(_t)
+                    if _nf is not None and plane_of(
+                            self.uf, _nf) is not None:
+                        _npl += 1
+                if _npl >= 3:
+                    continue
+                _r["filler"] = True
+                filler_recs.append(_r)
+                _fc9 = face_center(self.uf, _r["face"])
+                lines.append(
+                    "过渡面（未拟合）随特征删除 | 中心 "
+                    "({0})".format(
+                        "{0:.2f}, {1:.2f}, {2:.2f}".format(
+                            _fc9[0], _fc9[1], _fc9[2])
+                        if _fc9 else "-"))
+        # v173 (case C14d): filler faces also get restore
+        # specs. In the v172 field run the corner rounds
+        # next to the fillers could not terminate (NX:
+        # "不能终止圆角面") because the filler sites
+        # carried no seeds -- the user's manual blend
+        # seeded the corner patch's own rim edges. A
+        # filler takes a PATCH spec at the largest radius
+        # of a deleted round it touches; the corner claim
+        # machinery then picks the nearest connector edge
+        # at its site in Phase 3a. sph_ctr stays None, so
+        # the sphere constructions skip it.
+        for _r in filler_recs:
+            _nt2 = set()
+            try:
+                for _e in _r["face"].GetEdges():
+                    for _t in edge_face_tags(self.uf, _e):
+                        _nt2.add(_t)
+            except Exception:
+                pass
+            _rad = None
+            for _t in _nt2:
+                _nr = recs.get(_t)
+                if _nr is not None \
+                        and _nr.get("kind") == "round" \
+                        and (_rad is None
+                             or _nr["radius"] > _rad):
+                    _rad = _nr["radius"]
+            _fc8 = _r.get("ctr0") or face_center(
+                self.uf, _r["face"])
+            if _rad is None:
+                lines.append(
+                    "过渡面无相邻圆角，未建恢复规格 | "
+                    "中心 ({0})".format(
+                        "{0:.2f}, {1:.2f}, {2:.2f}".format(
+                            _fc8[0], _fc8[1], _fc8[2])
+                        if _fc8 else "-"))
+                continue
+            _fb2 = face_box(self.uf, _r["face"])
+            _win2 = 1.0
+            if _fb2 is not None:
+                _win2 = math.sqrt(sum(
+                    (_fb2[3 + i] - _fb2[i]) ** 2
+                    for i in range(3))) / 2.0 + 0.4
+            specs.append({
+                "pair": None,
+                "radius": _rad,
+                "center": _fc8,
+                "ball": True,
+                "tag": _r["face"].Tag,
+                "win": _win2,
+                "sph_ctr": None,
+                "sph_planes": [],
+                "nbr_tags": list(_nt2)})
+            _r["filler_spec"] = True
+        deleted_tags = set()
+        # v134, case S11: the delete order is LOAD-
+        # BEARING -- do not sort it. v133 sorted the
+        # delete list by face centre and the combined
+        # DeleteFace call failed on the native part
+        # (6 chamfers + 1 round undeletable even in two
+        # fallback passes), while the classification
+        # order -- the body's own face order -- deleted
+        # all 36 features cleanly in every v125-v131
+        # run. NX's heal follows the presented sequence;
+        # a geometrically sorted sequence is
+        # topologically random to it.
+        delete_recs = (round_recs + chamfer_recs + cone_recs
+                       + filler_recs)
+        if delete_recs:
+            # First design: ALL rounds/chamfers come off in
+            # ONE Delete Face operation; if that fails, fall
+            # back to one face at a time.
+            dfaces = [rec["face"] for rec in delete_recs]
+            try:
+                delete_faces(work, dfaces)
+                for f in dfaces:
+                    deleted_tags.add(f.Tag)
+            except Exception:
+                for rec in delete_recs:
+                    # v126, case S11: re-find the face by
+                    # tag on the CURRENT bodies first --
+                    # deleting one feature can invalidate a
+                    # neighbour's classification-time object
+                    # (CS-NEW: a frustum round answered
+                    # "no face selected" and the leftover
+                    # face poisoned its whole cluster). A
+                    # tag already gone means a neighbour's
+                    # heal absorbed the face, which for a
+                    # delete+restore feature IS a completed
+                    # delete.
+                    _tag = rec["face"].Tag
+                    if _tag in deleted_tags:
+                        continue
+                    if ("cone_patch" in rec
+                            and rec["cone_patch"]["round_tag"]
+                            not in deleted_tags):
+                        # v141: a cone patch is deleted solo
+                        # only once its round is already gone;
+                        # until then the pair attempts at the
+                        # round's turns own it, and a cone that
+                        # is never deleted is released to the
+                        # offset class below.
+                        continue
+                    _cur = None
+                    for _bk in bodies:
+                        _bb2 = bodies[_bk]
+                        if _bb2 is None:
+                            continue
+                        try:
+                            for _bf2 in _bb2.GetFaces():
+                                if _bf2.Tag == _tag:
+                                    _cur = _bf2
+                                    break
+                        except Exception:
+                            pass
+                        if _cur is not None:
+                            break
+                    if _cur is None:
+                        deleted_tags.add(_tag)
+                        continue
+                    _cc = face_center(self.uf, _cur)
+                    try:
+                        delete_faces(work, [_cur])
+                        deleted_tags.add(_tag)
+                    except Exception as exc:
+                        if "cone_patch" in rec:
+                            # v141: the cone's solo delete
+                            # failed after its round was
+                            # already deleted; the release
+                            # step below returns it to the
+                            # offset class (v140 behaviour).
+                            pass
+                        elif rec.get("filler"):
+                            # v172 (case C14): a filler
+                            # that refuses to delete stays
+                            # and offsets with the body in
+                            # Phase 2 -- the manual flow's
+                            # outcome for a missed face.
+                            lines.append(
+                                "过渡面删除失败，保留随侧面"
+                                "偏置 | 中心 ({0})".format(
+                                    "{0:.2f}, {1:.2f}, "
+                                    "{2:.2f}".format(
+                                        _cc[0], _cc[1],
+                                        _cc[2])
+                                    if _cc else "-"))
+                        elif rec["kind"] == "round":
+                            # v141, case S14: first retry
+                            # the round together with its
+                            # coaxial cone transition as
+                            # one pair delete -- with both
+                            # gone the heal closes with
+                            # planes only. On success the
+                            # pair helper has logged it and
+                            # this rec is done.
+                            if self._pair_delete(
+                                    work, bodies, rec,
+                                    _cur, deleted_tags,
+                                    lines):
+                                continue
+                            # v142, case S14: two more
+                            # pair mechanisms before the
+                            # Blend type -- the reversed
+                            # presentation order, then the
+                            # sequential cone-first removal.
+                            # The v141 run showed the plain
+                            # pair refused without a trace;
+                            # every rung now logs its own
+                            # outcome (see _pair_delete).
+                            if self._pair_delete(
+                                    work, bodies, rec,
+                                    _cur, deleted_tags,
+                                    lines, rev=True):
+                                continue
+                            if self._seq_delete(
+                                    work, bodies, rec,
+                                    _cur, deleted_tags,
+                                    lines):
+                                continue
+                            # v200 (NEW-04 circle
+                            # regression, 2026-12-07):
+                            # a round with no coaxial
+                            # cone pair whose generic
+                            # delete fails is DEFERRED
+                            # to the second sweep, not
+                            # Blend-deleted on the spot.
+                            # On the left copy the
+                            # X-round's generic delete
+                            # failed while the filler
+                            # patch still sat beside it;
+                            # the immediate Blend-type
+                            # delete healed differently
+                            # and seven further faces
+                            # merged away (43 faces left
+                            # after deletes vs 50 on the
+                            # right copy), which broke
+                            # the corner chain restore.
+                            # After the chamfers/filler
+                            # are gone the second sweep
+                            # retries the generic delete
+                            # first -- the neighbourhood
+                            # change is the remedy, the
+                            # Blend type stays its last
+                            # rung. Cone-pair rounds keep
+                            # the proven S14 ladder below
+                            # unchanged.
+                            if "cone_tag" not in rec:
+                                kept_rounds.append(rec)
+                                lines.append(
+                                    "圆角 R{0:.3f} | 普通"
+                                    "删除失败，延后到第二"
+                                    "轮删除（邻面删净后重试"
+                                    "通用删除）| 中心 {1}"
+                                    .format(
+                                        rec["radius"],
+                                        ("{0:.2f}, {1:.2f}, "
+                                         "{2:.2f}".format(
+                                             _cc[0], _cc[1],
+                                             _cc[2]))
+                                        if _cc else "-"))
+                                continue
+                            # v140, case S14: the generic
+                            # heal refuses some blends
+                            # outright; retry once through
+                            # the builder's Blend delete
                             # type before keeping the
                             # round.
                             _blend_ok = False
@@ -608,1396 +1889,3 @@ builder's Blend delete
                 groups.setdefault(gkey, []).append(
                     rec["face"])
             for gkey in sorted(groups.keys(),
-                               key=lambda k: -k[1]):
-                ok_n, fail_n = offset_with_fallback(
-                    work, groups[gkey], gkey[1], lines)
-                total_ok += ok_n
-                total_fail += fail_n
-        if skipped:
-            lines.append("跳过（缩量≈0）：{0} 个面".format(skipped))
-
-        # ---- Phase 2.5 (v130, case S11): delete heal
-        # faces left by the Phase 1 deletion next to the
-        # deleted rounds. On PM261073-M05-CS-NEW the
-        # delete heal closed both frustum bottom corners
-        # with NEW cylindrical faces; they persist into
-        # the result, sit on the exact vertices where the
-        # corner-cluster blends must terminate ("cannot
-        # terminate the blend face"), and bend the
-        # claiming onto phantom edges. Their neighbours
-        # are all planes, so deleting a heal face here
-        # lets the walls, flares and the base extend into
-        # a clean sharp corner, as on the parts that
-        # pass. A heal face is a NEW face (tag not among
-        # the original faces) whose centre lies within
-        # 0.45 of a deleted round's centre. One at a
-        # time, rescanning after each delete; a failed
-        # delete is blacklisted and ignored.
-        _dump_new_faces("偏置后")
-        if mode == "SQUARE_NEW":
-            _targets = []
-            for _tag in recs:
-                _r = recs[_tag]
-                if _r.get("kind") == "round" \
-                        and _tag in deleted_tags \
-                        and _r.get("ctr0"):
-                    _targets.append(_r["ctr0"])
-            _cleaned = 0
-            _cand_seen = 0
-            _del_fail = 0
-            _banned = set()
-            for _try in range(10):
-                _fresh = {}
-                for _bk in bodies:
-                    _b = bodies[_bk]
-                    if _b is None:
-                        continue
-                    try:
-                        for _bf in _b.GetFaces():
-                            _fresh[_bf.Tag] = _bf
-                    except Exception:
-                        pass
-                _cand = None
-                for _ftag in _fresh:
-                    if _ftag in recs or _ftag in _banned:
-                        continue
-                    _f = _fresh[_ftag]
-                    _ctr = face_center(self.uf, _f)
-                    if _ctr is None:
-                        continue
-                    _near = False
-                    for _t in _targets:
-                        if math.sqrt(sum(
-                                (_ctr[i] - _t[i]) ** 2
-                                for i in range(3))) <= 0.45:
-                            _near = True
-                            break
-                    if not _near:
-                        continue
-                    _cand = _f
-                    break
-                if _cand is None:
-                    break
-                _cand_seen += 1
-                try:
-                    delete_faces(work, [_cand])
-                    _cleaned += 1
-                except Exception:
-                    _del_fail += 1
-                    _banned.add(_cand.Tag)
-            lines.append(
-                "愈合面清理：删除 {0} 个（候选 {1} 个，"
-                "删除失败 {2} 个）".format(
-                    _cleaned, _cand_seen, _del_fail))
-            if _cleaned:
-                _dump_new_faces("清理后")
-
-        # v161 (user process rule, 2026-12-01 18:04):
-        # the side scaling is done -- remove parameters
-        # again immediately, so every restore operation
-        # below runs on a dumb solid.
-        if mode in ("SQUARE_NEW", "CIRCLE"):
-            _xl200 = mid_remove_params(
-                self.uf, work, bodies, recs, specs,
-                nbrs_by_tag, face_by_tag, lines, "侧边缩放后")
-            if _xl200:
-                deleted_tags = {
-                    _xl200.get(_t, _t)
-                    for _t in deleted_tags}
-                orig_edges = [
-                    ((min(_xl200.get(_k[0], _k[0]),
-                          _xl200.get(_k[1], _k[1])),
-                      max(_xl200.get(_k[0], _k[0]),
-                          _xl200.get(_k[1], _k[1]))),
-                     _m, _v)
-                    for _k, _m, _v in orig_edges]
-
-        # ---- Phase 3a0 (v95, case C12): corner-cluster
-        # chamfers go BEFORE the rounds. A chamfer whose
-        # strip ends at tiny faces (small cone patches in
-        # a crowded corner) restored after the rounds can
-        # be refused by NX's end conditions
-        # (CC145-01-06-01: one of two C0.15 corner
-        # chamfers failed after the R0.2 ring round came
-        # back). Cluster chamfers are tried here first;
-        # any that still fail fall through to the normal
-        # Phase 3b retry after the rounds, so each gets
-        # both orders. Non-cluster chamfers keep the
-        # user's order (rounds first, chamfers last).
-        chamfer_done_tags = set()
-        cluster_chamfers = [
-            rec for rec in chamfer_recs
-            if rec["face"].Tag in deleted_tags
-            and rec["chamfer"].get("cluster")
-            and not rec["chamfer"].get("chain")
-            and mode != "SQUARE_NEW"]
-        # v144, case C13: cluster chamfers immediately
-        # beside a corner ball/blend patch do NOT go
-        # early. In SQUARE (rounds first, top chamfers
-        # last) the west corner's grouped blend forms a
-        # true sphere; in CIRCLE those chamfers were
-        # already restored when the rounds blended, and
-        # NX closed the corner with a freeform patch
-        # instead (result diff 2026-12-01: sphere
-        # missing, an extra bspline in its place).
-        # Deferring just the ball-adjacent ones to the
-        # normal Phase 3b order keeps C12's early order
-        # for every other cluster chamfer.
-        # v145: round specs store their centre under
-        # "ctr", not "center" -- v144 read "center", the
-        # list was always empty and the deferral never
-        # engaged (field log 2026-12-01 00:32: all 14
-        # cluster chamfers restored before the rounds
-        # and the west corner closed as a bspline again).
-        _ball_ctrs = [(sp.get("ctr") or sp.get("center"))
-                      for sp in specs if sp.get("ball")
-                      and (sp.get("ctr")
-                           or sp.get("center")) is not None]
-        _ball_defer = False
-        if _ball_ctrs and cluster_chamfers:
-            # v146: when the part has a ball corner,
-            # ALL cluster chamfers defer to the normal
-            # Phase 3b order (rounds first, chamfers
-            # after -- the SQUARE_NEW order, field-
-            # proven on this very part: the sphere
-            # forms as the grouped blend's corner
-            # solution). The v144 distance test (0.8)
-            # and the v145 key fix both missed in the
-            # field: the corner chamfers' centres sit
-            # 0.60 and 0.88 from the ball centres
-            # (offline measurement on the original
-            # STEP) and a pair-sharing test checked
-            # offline against the STEP face graph
-            # catches nothing either -- the chamfers
-            # that poison the corner blend are not
-            # reliably identifiable one by one, but
-            # the whole cluster is at the corner's
-            # end. The early-restore mechanism itself
-            # (case C12) was built for a part with NO
-            # ball corner; on ball-corner parts no
-            # case has ever needed a chamfer early.
-            # If a future ball-corner part proves one
-            # does, narrow this rule by that case.
-            lines.append(
-                "角部倒角：{0} 个簇倒角改在圆角之后恢复"
-                "（本件有角部球面，按方形顺序先圆角后"
-                "倒角）".format(len(cluster_chamfers)))
-            cluster_chamfers = []
-            _ball_defer = True
-        if cluster_chamfers:
-            lines.append(
-                "角部倒角提前恢复（端部面积极小，"
-                "先于圆角）：{0} 个".format(
-                    len(cluster_chamfers)))
-            fresh = {}
-            for bk in bodies:
-                fbody = bodies[bk]
-                if fbody is None:
-                    continue
-                try:
-                    for bf in fbody.GetFaces():
-                        fresh[bf.Tag] = bf
-                except Exception:
-                    pass
-            cpairs = []
-            for rec in cluster_chamfers:
-                cs = rec["chamfer"]
-                fa = fresh.get(cs["pair"][0])
-                if fa is None:
-                    lines.append("重倒倒角 C{0:.3f} | 相邻面"
-                                 "已消失，跳过".format(
-                                     cs["leg"]))
-                    continue
-                edge = find_edge_between(self.uf, fa,
-                                         cs["pair"][1],
-                                         cs["center"])
-                if edge is None:
-                    lines.append("重倒倒角 C{0:.3f} | 找不到"
-                                 "尖边，跳过".format(
-                                     cs["leg"]))
-                    continue
-                mid = edge_midpoint(edge)
-                if mid is not None and cs.get("center") is not None:
-                    dd = math.sqrt(sum(
-                        (mid[i] - cs["center"][i]) ** 2
-                        for i in range(3)))
-                    if dd > max(1.5, 6.0 * cs["leg"]):
-                        lines.append(
-                            "重倒倒角 C{0:.3f} | 候选边离原"
-                            "倒角太远（{1:.2f} mm），跳过"
-                            .format(cs["leg"], dd))
-                        continue
-                cpairs.append((edge, cs["leg"],
-                               rec["face"].Tag))
-            if cpairs:
-                by_leg = {}
-                for edge, leg, rtag in cpairs:
-                    by_leg.setdefault(
-                        round(leg, 3), []).append((edge, rtag))
-                done_pre = 0
-                for leg in by_leg:
-                    pairs_l = by_leg[leg]
-                    try:
-                        n_ok = apply_chamfers(
-                            work, [e for e, _t in pairs_l],
-                            leg)
-                        done_pre += n_ok
-                        if n_ok == len(pairs_l):
-                            for _e, rtag in pairs_l:
-                                chamfer_done_tags.add(rtag)
-                    except Exception:
-                        for edge, rtag in pairs_l:
-                            try:
-                                done_pre += apply_chamfers(
-                                    work, [edge], leg)
-                                chamfer_done_tags.add(rtag)
-                            except Exception as exc:
-                                # Not counted here: Phase 3b
-                                # retries and does the counting.
-                                eb = face_box(self.uf, edge)
-                                elen = -1.0
-                                if eb is not None:
-                                    elen = math.sqrt(sum(
-                                        (eb[3 + i] - eb[i]) ** 2
-                                        for i in range(3)))
-                                lines.append(
-                                    "重倒倒角 C{0:.3f} | 失败"
-                                    "（{1}）｜边长≈{2:.2f}"
-                                    .format(leg, exc, elen))
-                if done_pre:
-                    total_ok += 1
-                    lines.append(
-                        "倒角已恢复（提前）：{0} 条边".format(
-                            done_pre))
-
-        # v164 removal bisect: pinpoint which phase's
-        # features break the finish removal ("未选择工具
-        # 实体" since v161 despite mid removals succeeding).
-        # Each attempt dissolves the tree so far; a success
-        # also leaves less for the finish removal to do.
-        if mode in ("SQUARE_NEW", "CIRCLE"):
-            _xl200 = mid_remove_params(
-                self.uf, work, bodies, recs, specs,
-                nbrs_by_tag, face_by_tag, lines, "3a0球面后")
-            if _xl200:
-                deleted_tags = {
-                    _xl200.get(_t, _t)
-                    for _t in deleted_tags}
-                chamfer_done_tags = {
-                    _xl200.get(_t, _t)
-                    for _t in chamfer_done_tags}
-                orig_edges = [
-                    ((min(_xl200.get(_k[0], _k[0]),
-                          _xl200.get(_k[1], _k[1])),
-                      max(_xl200.get(_k[0], _k[0]),
-                          _xl200.get(_k[1], _k[1]))),
-                     _m, _v)
-                    for _k, _m, _v in orig_edges]
-
-        # ---- Phase 3a: re-create the profile rounds FIRST.
-        # Restore edges are selected by PATH (the user's
-        # rule, 2026-11-19: the restored set is exactly
-        # the original R rounds' edges; his photo draws
-        # one round's path as a red line along the step).
-        # A straight round restores the post-deletion
-        # edges between its two main neighbours -- the
-        # edges lying on its path. A corner patch
-        # restores only the short connector segments at
-        # its corner: NEW edges on the level's top face
-        # whose other face is one of the patch's original
-        # neighbours and whose endpoints both stay close
-        # to the patch centre. A long heal chord (the
-        # top/slant diagonal) lies on no round's path and
-        # is never selected; original edges (provenance
-        # snapshot) are never selected either. A deleted
-        # round that claims no edge is reported, never
-        # silent.
-        if deleted_rounds:
-            tol = gap + 0.06
-
-            def _is_original(tags, mid, edge):
-                pair_key = (min(tags), max(tags))
-                everts = None
-                for ok_key, omid, overts in orig_edges:
-                    if ok_key != pair_key:
-                        continue
-                    dd = math.sqrt(sum(
-                        (mid[i] - omid[i]) ** 2
-                        for i in range(3)))
-                    if dd <= tol:
-                        return True
-                    if overts:
-                        if everts is None:
-                            try:
-                                everts = [
-                                    (float(v.X), float(v.Y),
-                                     float(v.Z))
-                                    for v in
-                                    edge.GetVertices()]
-                            except Exception:
-                                everts = []
-                        if (len(everts) == len(overts)
-                                and len(everts) == 2):
-                            def _pd(p, q):
-                                return math.sqrt(sum(
-                                    (p[j] - q[j]) ** 2
-                                    for j in range(3)))
-                            dm = min(
-                                max(_pd(everts[0],
-                                        overts[0]),
-                                    _pd(everts[1],
-                                        overts[1])),
-                                max(_pd(everts[0],
-                                        overts[1]),
-                                    _pd(everts[1],
-                                        overts[0])))
-                            if dm <= tol:
-                                return True
-                return False
-
-            def _elen(edge):
-                eb = face_box(self.uf, edge)
-                if eb is None:
-                    return -1.0
-                return math.sqrt(sum(
-                    (eb[3 + i] - eb[i]) ** 2
-                    for i in range(3)))
-
-            fresh = {}
-            for bk in bodies:
-                fbody = bodies[bk]
-                if fbody is None:
-                    continue
-                try:
-                    for bf in fbody.GetFaces():
-                        fresh[bf.Tag] = bf
-                except Exception:
-                    pass
-            # v170 (user, 2026-12-02 23:51: "按照方形
-            # 骨架重新写"): CIRCLE no longer pre-cuts
-            # the sphere. The v148-v169 pre-cut design
-            # is scrapped: the ball corner now forms
-            # exactly as in SQUARE_NEW -- through the
-            # claims, the corner chain blend (v169) and
-            # the grouped-blend cascade, with the
-            # deferred geometric verdict after. The
-            # v142-v147 blend failures this pre-cut was
-            # built for predate the v146 chamfer
-            # deferral (ball parts restore rounds
-            # before cluster chamfers, the square
-            # order). _sphere_cut survives only as a
-            # Phase 3g2 backstop for a corner the
-            # blends still leave open.
-            sharp_edges = []
-            seen_se = set()
-            for bf in fresh.values():
-                try:
-                    bfedges = bf.GetEdges()
-                except Exception:
-                    continue
-                for e in bfedges:
-                    if e.Tag in seen_se:
-                        continue
-                    seen_se.add(e.Tag)
-                    sharp_edges.append(e)
-
-            live_specs = [sp for sp in specs
-                          if sp["tag"] in deleted_tags]
-            for sp in live_specs:
-                sp["claimed"] = 0
-            pairs = []
-            claimed_tags = set()
-
-            # v186 (case S15): in SQUARE_NEW a TRUE
-            # sphere corner (sph_ctr recorded) owns NO
-            # restore edge -- its rim edges belong to
-            # its three neighbouring rounds, and the
-            # sphere forms jointly where their blends
-            # meet. On NEW-FX (v185) the four sphere
-            # specs claimed rim edges in the corner
-            # stages: the grouped blend failed with
-            # "blend faces overlap", two rim rounds
-            # lost their edges to spheres, one sphere
-            # got nothing, and ALL FOUR corners came
-            # back as cylinder roll-overs (0/4 true
-            # spheres in the result STEP). Stood-down
-            # spheres skip every claiming stage below
-            # and go to the type-strict deferred
-            # verdict, exactly like circle's corners.
-            _sq_sph_down = set()
-            if mode == "SQUARE_NEW":
-                _sq_sph_down = {
-                    id(_sp) for _sp in live_specs
-                    if _sp.get("sph_ctr") is not None}
-                if _sq_sph_down:
-                    lines.append(
-                        "方形缩放：真球面角 {0} 个不认领"
-                        "恢复边，由相邻三圆角成组倒圆在"
-                        "角部共同形成（后段验真球面）"
-                        .format(len(_sq_sph_down)))
-            # v200 (NEW-04 square regression,
-            # 2026-12-07): a trihedral TRANSITION patch
-            # -- a small ball-form face whose neighbours
-            # are ALL pair-form rounds, the rounds'
-            # pair planes being exactly three mutually
-            # orthogonal planes each shared by two of
-            # the rounds (NEW-04 tag 49: neighbours
-            # cylinders 35/48/50, pair planes
-            # {30,31,33}) -- owns no restore edge
-            # either. The three sharp edges at its
-            # corner belong to the three neighbouring
-            # rounds; the patch is their joint blend's
-            # corner solution (offline OCC replica:
-            # filleting the three corner edges at
-            # R0.05/R0.10/R0.10 in ONE feature creates
-            # exactly one B-spline patch in a 0.1 cube,
-            # diag 0.173 -- the original patch; equal
-            # radii create the sphere instead). The
-            # v199 own-top fix let this patch reach
-            # arbitration, where it lost its only
-            # candidate to the R0.100 round -- correct
-            # arbitration, wrong premise: it should
-            # stand down like a sphere and pull its
-            # three rounds into the corner cluster
-            # (sharing round 48 with the sphere cluster
-            # unions both corners into one feature).
-            _sq_patch_down = set()
-            if mode == "SQUARE_NEW":
-                _spec_by_tag0 = {
-                    _sp["tag"]: _sp
-                    for _sp in live_specs}
-                for _sp in live_specs:
-                    if not _sp["ball"] \
-                            or _sp["pair"] is not None \
-                            or _sp.get("sph_ctr") \
-                            is not None:
-                        continue
-                    _nbrs = nbrs_by_tag.get(
-                        _sp["tag"], set())
-                    if len(_nbrs) != 3 or any(
-                            _t not in _spec_by_tag0
-                            for _t in _nbrs):
-                        continue
-                    _members = [
-                        _spec_by_tag0[_t]
-                        for _t in _nbrs]
-                    if any(_m.get("sph_ctr")
-                           is not None
-                           for _m in _members):
-                        continue
-                    # v201 (NEW-04 v200 field): member
-                    # rounds need NOT be pair-form. The
-                    # X-round neighbour is a short
-                    # segment (diag 0.297 <= patch
-                    # threshold 0.35), so it is a
-                    # patch-form spec with pair=None --
-                    # the v200 pair-form filter rejected
-                    # the patch outright and it never
-                    # stood down. Identify the corner
-                    # planes topologically instead: the
-                    # planes adjacent to exactly two of
-                    # the three member rounds (end-cap
-                    # planes touch only one member and
-                    # drop out). NEW-04: members
-                    # 35/48/50, plane counts
-                    # 30:2 / 31:2 / 33:2 / 7:1 / 32:1.
-                    _pair_cnt = {}
-                    _member_planes = []
-                    for _m in _members:
-                        _mpl = set()
-                        for _pt in nbrs_by_tag.get(
-                                _m["tag"], set()):
-                            _pr2 = recs.get(_pt)
-                            if _pr2 is not None and \
-                                    _pr2.get("ftype") \
-                                    == FT_PLANE:
-                                _mpl.add(_pt)
-                        _member_planes.append(_mpl)
-                        for _pt in _mpl:
-                            _pair_cnt[_pt] = \
-                                _pair_cnt.get(_pt, 0) + 1
-                    _corner_planes = {
-                        _pt for _pt, _n
-                        in _pair_cnt.items() if _n == 2}
-                    if len(_corner_planes) != 3:
-                        continue
-                    if any(len(_mpl & _corner_planes)
-                           != 2
-                           for _mpl in _member_planes):
-                        continue
-                    _pair_cnt = {
-                        _pt: 2
-                        for _pt in _corner_planes}
-                    _normals = []
-                    _ok200 = True
-                    for _pt in _pair_cnt:
-                        _pr = recs.get(_pt)
-                        if _pr is None or not _pr.get(
-                                "nl"):
-                            _ok200 = False
-                            break
-                        _normals.append(_pr["nl"])
-                    if not _ok200 or len(_normals) != 3:
-                        continue
-                    if any(abs(sum(
-                            _normals[_i][_k]
-                            * _normals[_j][_k]
-                            for _k in range(3))) > 0.2
-                           for _i in range(3)
-                           for _j in range(_i + 1, 3)):
-                        continue
-                    _sp["_transition_patch"] = True
-                    _sq_patch_down.add(id(_sp))
-                if _sq_patch_down:
-                    lines.append(
-                        "方形缩放：三圆角过渡贴片 {0} 个"
-                        "不认领恢复边，由相邻三圆角成组"
-                        "倒圆在角部共同形成（后段验贴片）"
-                        .format(len(_sq_patch_down)))
-
-            # Level split (user, 2026-11-19): the UPPER
-            # level's corner arcs are selected with the
-            # v56 parameters; the LOWER level keeps the
-            # path selection and its R formation. Levels
-            # are clusters of the deleted rounds' centre
-            # heights (gap > 0.25 splits); on the user's
-            # parts the upper (main-top) level is the
-            # cluster at the smaller centre Z.
-            _zs = sorted(
-                loc_pt(frame, sp["center"])[2]
-                for sp in live_specs
-                if sp["center"] is not None)
-            _bound = None
-            for _i in range(len(_zs) - 1):
-                if _zs[_i + 1] - _zs[_i] > COND["level_split_gap"]:
-                    _bound = (_zs[_i]
-                              + _zs[_i + 1]) / 2.0
-                    break
-            upper_tags = set()
-            for sp in live_specs:
-                if sp["center"] is None:
-                    continue
-                if _bound is None or \
-                        loc_pt(frame, sp["center"])[2] \
-                        < _bound:
-                    upper_tags.add(sp["tag"])
-            self.log(
-                "选边分层：上层圆角 {0} 个（v56参数）| "
-                "下层圆角 {1} 个（行程选边）".format(
-                    len(upper_tags),
-                    len(live_specs) - len(upper_tags)))
-
-            _patch_specs = [
-                _sp for _sp in live_specs
-                if _sp["pair"] is None
-                and _sp.get("sph_ctr") is None]
-            lines.append(
-                "选边分层：上层 {0} 个 / 下层 {1} 个；"
-                "贴片形圆角规格轴线覆盖 {2}/{3}".format(
-                    len(upper_tags),
-                    len(live_specs) - len(upper_tags),
-                    sum(1 for _sp in _patch_specs
-                        if _sp.get("axis_dir")),
-                    len(_patch_specs)))
-
-            # v191/v192 (case S15): axis-line gate for
-            # patch-form claim stages. A cylindrical
-            # round's restore edge lies on the corner
-            # line of its two walls, at a fixed
-            # perpendicular distance from the round's
-            # axis line (R/sin(theta/2); R*sqrt(2) for
-            # square corners). On NEW-FX the left
-            # rim segment (patch-form) claimed a
-            # diagonal edge of the slanted transition
-            # plane 0.36 from its axis line -- its
-            # blend was built at the wrong station
-            # and the corner sphere never formed,
-            # while the identical right end claimed
-            # correctly. Candidates farther than
-            # max(0.04, 2.6R) from the axis line are
-            # not this round's edge.
-            _axis_rej = [0]
-
-            def _axis_line_dist(_sp, _md):
-                _ad = _sp.get("axis_dir")
-                _ap = _sp.get("axis_pt")
-                if not _ad or not _ap or _md is None:
-                    return None
-                _w = [_md[i] - _ap[i] for i in range(3)]
-                _al = sum(_w[i] * _ad[i]
-                          for i in range(3))
-                _p2 = sum(v * v for v in _w) - _al * _al
-                return math.sqrt(max(0.0, _p2))
-
-            def _axis_gate(_sp, _md):
-                _d = _axis_line_dist(_sp, _md)
-                if _d is None:
-                    return False
-                if _d > max(0.04,
-                            2.6 * _sp["radius"]):
-                    _axis_rej[0] += 1
-                    return True
-                return False
-
-            # Straight rounds first: every segment lying
-            # on their path (between their two main
-            # neighbours).
-            for sp in live_specs:
-                if sp["pair"] is None:
-                    continue
-                fa = fresh.get(sp["pair"][0])
-                if fa is not None:
-                    cand_edges = find_edges_between(
-                        self.uf, fa, sp["pair"][1],
-                        sp["center"], sp["win"])
-                else:
-                    # One of the pair faces was rebuilt by
-                    # the offset (new tag): find the path
-                    # segments through the surviving face.
-                    cand_edges = []
-                    for e in sharp_edges:
-                        _tg = edge_face_tags(self.uf, e)
-                        if sp["pair"][1] not in _tg:
-                            continue
-                        _md = edge_midpoint(e)
-                        if _md is None or sp["center"] is None:
-                            continue
-                        _dd = math.sqrt(sum(
-                            (_md[i] - sp["center"][i]) ** 2
-                            for i in range(3)))
-                        if _dd <= sp["win"]:
-                            cand_edges.append(e)
-                for e in cand_edges:
-                    if e.Tag in claimed_tags:
-                        continue
-                    tags = edge_face_tags(self.uf, e)
-                    if len(tags) != 2:
-                        continue
-                    mid = edge_midpoint(e)
-                    if mid is None:
-                        continue
-                    if _is_original(tags, mid, e):
-                        continue
-                    claimed_tags.add(e.Tag)
-                    sp["claimed"] += 1
-                    self.log(
-                        "恢复边认领：R{0:.3f} 圆柱 | "
-                        "边长 {1:.3f} | 中点 ({2:.2f}, "
-                        "{3:.2f}, {4:.2f}) | 圆角中心 "
-                        "({5:.2f}, {6:.2f}, "
-                        "{7:.2f})".format(
-                            sp["radius"], _elen(e),
-                            mid[0], mid[1], mid[2],
-                            sp["center"][0],
-                            sp["center"][1],
-                            sp["center"][2]))
-                    pairs.append((e, sp["radius"], sp))
-
-            # Corner patches: the short connector
-            # segments where their neighbours' paths
-            # meet around the corner.
-            spec_by_tag = {}
-            for sp in live_specs:
-                spec_by_tag[sp["tag"]] = sp
-            # v138, case S12b: candidates of the lower
-            # corner stage are collected across ALL specs
-            # and arbitrated after the scan (see the
-            # arbitration block below), never claimed
-            # sequentially in spec order.
-            _corner_cands = []
-            for sp in live_specs:
-                if not sp["ball"]:
-                    continue
-                if id(sp) in _sq_sph_down \
-                        or id(sp) in _sq_patch_down:
-                    continue
-                if sp["tag"] in upper_tags:
-                    # Upper level: claimed by the v56
-                    # parameters below, not by the path
-                    # rule.
-                    continue
-                    continue
-                nbrs = nbrs_by_tag.get(sp["tag"], set())
-                # The healed corner segment can border a
-                # face the patch itself never touched: the
-                # heal extends the faces beyond the patch's
-                # neighbouring rounds (e.g. the end wall
-                # behind the end cylinder). Allow faces one
-                # step removed -- neighbours of the patch's
-                # round neighbours -- as the segment's
-                # other side (2026-11-20 ledge part: the
-                # true segment, plane+plane 0.327 long,
-                # sat 0.058 from the patch centre and was
-                # rejected by the strict neighbour test).
-                allowed = set(nbrs)
-                for _t in nbrs:
-                    if _t in nbrs_by_tag:
-                        allowed |= nbrs_by_tag[_t]
-                ctr = sp["center"]
-                pair_faces = []
-                for t in nbrs:
-                    nsp = spec_by_tag.get(t)
-                    if nsp is not None \
-                            and nsp["pair"] is not None:
-                        pair_faces.extend(nsp["pair"])
-                if not pair_faces:
-                    # No neighbouring straight round (the
-                    # corner sits between patches, e.g. at
-                    # the slanted step): fall back to all
-                    # pairs; the level is picked by height
-                    # below.
-                    for _sp2 in live_specs:
-                        if _sp2["pair"] is not None:
-                            pair_faces.extend(_sp2["pair"])
-                # v195 (case S15): _top_score hoisted
-                # above both derivations -- the own-top
-                # rule below scores with it too.
-                def _top_score(t):
-                    r = recs.get(t)
-                    nz = abs(r["nl"][2]) \
-                        if r is not None \
-                        and r.get("nl") else 0.0
-                    _fc = None
-                    if t in face_by_tag:
-                        _fc = face_center(
-                            self.uf, face_by_tag[t])
-                    zd = abs(
-                        loc_pt(frame, _fc)[2]
-                        - loc_pt(frame, ctr)[2]) \
-                        if _fc is not None \
-                        and ctr else 999.0
-                    return (0 if nz > 0.7 else 1, zd)
-
-                top_tag = None
-                if pair_faces:
-                    # The level's top face is the
-                    # HORIZONTAL pair face CLOSEST in Z
-                    # to the patch centre. (Counting
-                    # occurrences misfired when a patch
-                    # had no neighbouring pair specs and
-                    # the fallback pooled both levels:
-                    # the upper top outvoted the ledge
-                    # top 3:2 and every true segment was
-                    # rejected as not touching the level
-                    # top -- 2026-11-20 ledge part, patch
-                    # at z=-0.45 vs upper top z=-1.00.)
-                    top_tag = min(set(pair_faces),
-                                  key=_top_score)
-                # v195 (case S15) own-top rule,
-                # SQUARE_NEW only (circle's v184
-                # configuration is frozen): a patch
-                # that itself touches a Z-facing plane
-                # restores along THAT plane -- it is
-                # the level's horizontal face by
-                # construction. Root cause of the
-                # NEW-FX rim failures: the rim patches
-                # have NO neighbouring pair spec, so
-                # pair_faces fell back to pooling every
-                # pair spec's walls -- on the teeth all
-                # of them score (1, ~0.45) (end walls
-                # and the bottom, none Z-facing), and
-                # min() picks an arbitrary one. When
-                # the pick was the FAR end wall, the
-                # patch's true edge (on the real top
-                # plane) was rejected as not touching
-                # the level top, and the slanted
-                # plane's diagonal edge -- which does
-                # touch that far wall -- was claimed
-                # instead, in this stage, before the
-                # escalation stage could rescue the
-                # patch with its true edge. Which
-                # segment lost varied run to run (full
-                # part: the 70.10 rim; split teeth: the
-                # right tooth's 71.37 rim; the left
-                # tooth escaped) -- a coin flip, not
-                # geometry. The patch's own Z-facing
-                # neighbour removes the guesswork.
-                _own_top = None
-                if mode == "SQUARE_NEW":
-                    _own_z = []
-                    for _t in nbrs:
-                        _r = recs.get(_t)
-                        # v199 (NEW-04 regression):
-                        # planes only. A vertical
-                        # round's AXIS is local-Z
-                        # parallel, so the unfiltered
-                        # test crowned the cylinder
-                        # below the patch as its
-                        # "top" and the patch's true
-                        # edge was rejected for not
-                        # touching it (R0.050
-                        # transition patch beside
-                        # the west sphere, square
-                        # run 2026-12-04).
-                        if _r is not None \
-                                and _r.get("ftype") \
-                                == FT_PLANE \
-                                and _r.get("nl") \
-                                and abs(_r["nl"][2]) > 0.7:
-                            _own_z.append(_t)
-                    if _own_z:
-                        _own_top = min(_own_z,
-                                       key=_top_score)
-                if _own_top is not None:
-                    top_tag = _own_top
-                # v199 (NEW-04 regression): the
-                # touch test below is only meaningful
-                # when the derived level top is a
-                # plane; a non-plane "top" means the
-                # derivation failed, and the test
-                # would only misreject (the allowed
-                # + endpoint + arbitration tests
-                # still guard the claim).
-                _top_is_plane = False
-                if top_tag is not None:
-                    _trq = recs.get(top_tag)
-                    _top_is_plane = bool(
-                        _trq is not None
-                        and _trq.get("ftype")
-                        == FT_PLANE)
-                if top_tag is not None:
-                    _tr = recs.get(top_tag)
-                    _tz = None
-                    if top_tag in face_by_tag:
-                        _tc = face_center(
-                            self.uf, face_by_tag[top_tag])
-                        if _tc is not None:
-                            _tz = loc_pt(frame, _tc)[2]
-                    sp["top_info"] = "{0} z={1}".format(
-                        FTYPE_CN.get(_tr.get("ftype"), "?")
-                        if _tr else "?",
-                        "{0:.2f}".format(_tz)
-                        if _tz is not None else "?")
-                else:
-                    sp["top_info"] = "未定出"
-                if _own_top is not None:
-                    sp["top_info"] += "·自有顶面"
-                if top_tag is None or ctr is None:
-                    if top_tag is None and ctr is not None:
-                        self.log(
-                            "角部圆角 R{0:.3f} | 未定出本层"
-                            "顶面 | 中心 ({1:.2f}, {2:.2f}, "
-                            "{3:.2f})".format(
-                                sp["radius"], ctr[0],
-                                ctr[1], ctr[2]))
-                    continue
-                lim = max(COND["patch_end_min"], COND["patch_end_factor"] * sp["radius"])
-                # A corner patch owns exactly ONE
-                # connector segment (v73). A second
-                # claimed edge from the same ball is
-                # always another round's path or a sharp
-                # edge (2026-11-20 double-step part: one
-                # ball claimed its 0.099 arc AND the
-                # groove torus's 0.397 path edge, rolling
-                # a spurious round across the groove
-                # mouth). v138: WHICH segment a patch owns
-                # is no longer decided here in spec order;
-                # every passing candidate is collected
-                # and arbitrated after the scan.
-                for e in sharp_edges:
-                    if e.Tag in claimed_tags:
-                        continue
-                    tags = edge_face_tags(self.uf, e)
-                    if len(tags) != 2:
-                        continue
-                    if _top_is_plane \
-                            and top_tag not in tags:
-                        _rm = edge_midpoint(e)
-                        if _rm is not None and math.sqrt(
-                                sum((_rm[i] - ctr[i]) ** 2
-                                    for i in range(3))) <= 0.6:
-                            sp.setdefault(
-                                "rejects", []).append(
-                                ("不沾本层顶面",
-                                 _elen(e), _rm))
-                        continue
-                    if _top_is_plane:
-                        other = tags[0] \
-                            if tags[1] == top_tag \
-                            else tags[1]
-                        _other_ok = other in allowed
-                    else:
-                        _other_ok = (tags[0] in allowed
-                                     or tags[1] in allowed)
-                    if not _other_ok:
-                        _rm = edge_midpoint(e)
-                        if _rm is not None and math.sqrt(
-                                sum((_rm[i] - ctr[i]) ** 2
-                                    for i in range(3))) <= 0.6:
-                            sp.setdefault(
-                                "rejects", []).append(
-                                ("另一面不在允许集",
-                                 _elen(e), _rm))
-                        continue
-                    mid = edge_midpoint(e)
-                    if mid is None:
-                        continue
-                    # No provenance exclusion here: the
-                    # connector segment at a corner can be
-                    # the kept side round's top rim arc,
-                    # which already exists in the original
-                    # model (the user's manual picks include
-                    # it) yet belongs to the restore set.
-                    # The top-face + neighbour + endpoint
-                    # tests are what keep unrelated original
-                    # edges (e.g. the side rounds' lower
-                    # rims) out.
-                    try:
-                        verts = e.GetVertices()
-                    except Exception:
-                        continue
-                    ok_ends = True
-                    for v in verts:
-                        dv = math.sqrt(
-                            (float(v.X) - ctr[0]) ** 2
-                            + (float(v.Y) - ctr[1]) ** 2
-                            + (float(v.Z) - ctr[2]) ** 2)
-                        if dv > lim:
-                            ok_ends = False
-                            break
-                    if not ok_ends:
-                        if math.sqrt(sum(
-                                (mid[i] - ctr[i]) ** 2
-                                for i in range(3))) <= 0.6:
-                            sp.setdefault(
-                                "rejects", []).append(
-                                ("端点超限", _elen(e), mid))
-                        continue
-                    _dm = math.sqrt(sum(
-                        (mid[i] - ctr[i]) ** 2
-                        for i in range(3)))
-                    if _axis_gate(sp, mid):
-                        continue
-                    _corner_cands.append((_dm, sp, e, mid))
-
-            # v138, case S12b: arbitration for the lower
-            # corner stage. Sequential claiming made the
-            # owner of a shared connector edge depend on
-            # the body's face enumeration order: on
-            # PM261073-M05-NEW the west foot edge (0.35,
-            # underlying rounds R0.100 + a variable
-            # transition) went to the R0.050 transition
-            # patch, its R0.050 blend closed the corner
-            # with a plain cylinder, and neither the
-            # R0.100 ball nor the R0.100 foot cylinder
-            # formed; on the sibling CS-NEW the ball won
-            # the same race by enumeration luck and the
-            # whole corner formed. The two specs'
-            # midpoint distances tie within a few
-            # thousandths (centre-estimate noise), so
-            # distance cannot arbitrate; the radius can
-            # (0.100 vs 0.050 -- the edge's principal
-            # blend). Rule: each spec's candidates stay
-            # ranked by midpoint distance (the pre-v138
-            # per-spec preference is unchanged); while
-            # unsatisfied specs remain, take every spec's
-            # best unclaimed candidate, and where several
-            # specs' bests are the SAME edge, award it to
-            # the largest radius (tie: smaller distance);
-            # losers fall back to their next candidate.
-            # Uncontested edges go to their only candidate
-            # exactly as before. One edge per spec and
-            # one spec per edge, as before (v73).
-            _corner_done = set()
-            while True:
-                _bests = {}
-                for _dm, sp, e, mid in _corner_cands:
-                    if e.Tag in claimed_tags:
-                        continue
-                    if id(sp) in _corner_done:
-                        continue
-                    _cur = _bests.get(id(sp))
-                    if _cur is None or _dm < _cur[0]:
-                        _bests[id(sp)] = (_dm, sp, e, mid)
-                if not _bests:
-                    break
-                _by_edge = {}
-                for _cand in _bests.values():
-                    _by_edge.setdefault(
-                        _cand[2].Tag, []).append(_cand)
-                for _etag in _by_edge:
-                    _grp = _by_edge[_etag]
-                    _grp.sort(key=lambda c: (
-                        -c[1]["radius"], c[0]))
-                    _dm, sp, e, mid = _grp[0]
-                    claimed_tags.add(e.Tag)
-                    _corner_done.add(id(sp))
-                    sp["claimed"] += 1
-                    self.log(
-                        "恢复边认领：R{0:.3f} 角部 | "
-                        "边长 {1:.3f} | 中点 ({2:.2f}, "
-                        "{3:.2f}, {4:.2f}) | 圆角中心 "
-                        "({5:.2f}, {6:.2f}, "
-                        "{7:.2f})".format(
-                            sp["radius"], _elen(e),
-                            mid[0], mid[1], mid[2],
-                            sp["center"][0],
-                            sp["center"][1],
-                            sp["center"][2]))
-                    pairs.append((e, sp["radius"], sp))
-
-            # v195 (case S15): the corner stage's
-            # per-spec rejects go to the case log for
-            # specs still unclaimed here. They used to
-            # live only in the Listing Window, which
-            # is how the top_tag coin flip stayed
-            # invisible through six NEW-FX field runs.
-            for sp in live_specs:
-                if not sp["ball"]:
-                    continue
-                if id(sp) in _sq_sph_down \
-                        or id(sp) in _sq_patch_down:
-                    continue
-                if sp["tag"] in upper_tags:
-                    continue
-                if sp.get("claimed"):
-                    continue
-                _rj = sp.get("rejects") or []
-                if not _rj:
-                    continue
-                _cnt = {}
-                for _why, _el, _rm in _rj:
-                    _cnt[_why] = _cnt.get(_why, 0) + 1
-                _cc = sp["center"]
-                lines.append(
-                    "角部认领拒绝明细：R{0:.3f} 中心 "
-                    "({1:.2f}, {2:.2f}, {3:.2f})，顶面 "
-                    "{4}；{5}".format(
-                        sp["radius"], _cc[0], _cc[1],
-                        _cc[2], sp.get("top_info", "?"),
-                        "，".join(
-                            "{0}×{1}".format(k, v)
-                            for k, v in sorted(
-                                _cnt.items()))))
-
-            # UPPER level corner patches: v56 parameters
-            # (user, 2026-11-19 -- these replace the
-            # latest version's upper arc selection; the
-            # lower level's R formation above is kept).
-            # A candidate is a NEW edge (provenance:
-            # original pair + midpoint or endpoints
-            # within gap + 0.06) within max(0.3, 0.75R)
-            # of the patch centre, short segments only
-            # (<= max(0.3, 2.5R)).
-            # Distance-ordered arbitration (v71): all
-            # (patch, candidate) pairs are collected and
-            # claimed nearest-first, so a segment goes to
-            # the patch it is closest to. Sequential
-            # per-patch claiming let the first of three
-            # clustered groove-end patches take a
-            # neighbour's segment and left the last one
-            # with none (2026-11-20 double-step part).
-            _cands56 = []
-            for sp in live_specs:
-                if not sp["ball"]:
-                    continue
-                if id(sp) in _sq_sph_down \
-                        or id(sp) in _sq_patch_down:
-                    continue
-                if sp["tag"] not in upper_tags:
-                    continue
-                ctr = sp["center"]
-                if ctr is None:
-                    continue
-                win56 = max(COND["v56_win_min"], COND["v56_win_factor"] * sp["radius"])
-                lim56 = max(COND["v56_len_min"], COND["v56_len_factor"] * sp["radius"])
-                for e in sharp_edges:
-                    if e.Tag in claimed_tags:
-                        continue
-                    tags = edge_face_tags(self.uf, e)
-                    if len(tags) != 2:
-                        continue
-                    mid = edge_midpoint(e)
-                    if mid is None:
-                        continue
-                    if _is_original(tags, mid, e):
-                        continue
-                    dd = math.sqrt(sum(
-                        (mid[i] - ctr[i]) ** 2
-                        for i in range(3)))
-                    if dd > win56:
-                        continue
-                    if _elen(e) > lim56:
-                        continue
-                    if _axis_gate(sp, mid):
-                        continue
-                    _cands56.append((dd, sp, e, mid))
-            _cands56.sort(key=lambda t: t[0])
-            for _dd, sp, e, mid in _cands56:
-                if e.Tag in claimed_tags:
-                    continue
-                if sp["claimed"] >= 1:
-                    # One connector per corner patch
-                    # (same rule as the path claim, v73).
-                    continue
-                claimed_tags.add(e.Tag)
-                sp["claimed"] += 1
-                self.log(
-                    "恢复边认领：R{0:.3f} 角部"
-                    "（v56参数） | 边长 {1:.3f} | "
-                    "中点 ({2:.2f}, {3:.2f}, "
-                    "{4:.2f}) | 圆角中心 ({5:.2f}, "
-                    "{6:.2f}, {7:.2f})".format(
-                        sp["radius"], _elen(e),
-                        mid[0], mid[1], mid[2],
-                        sp["center"][0],
-                        sp["center"][1],
-                        sp["center"][2]))
-                pairs.append((e, sp["radius"], sp))
-
-            # ---- Auto-adaptation, selection stage
-            # (v75; user, 2026-11-20): for KNOWN
-            # problems, automatically pick the matching
-            # remedy code and retry until the task
-            # completes. A round that claimed nothing
-            # escalates in fixed steps -- widen the
-            # search window, then allow longer segments
-            # -- taking only edges nobody claimed, the
-            # nearest first, provenance always on (the
-            # no-more-no-fewer rule still guards).
-            adapt_count = 0
-            _allowed_by_tag = {}
-            for _fp in footprints_all:
-                _allowed_by_tag[_fp["tag"]] = _fp["allowed"]
-            for sp in live_specs:
-                if sp["claimed"] > 0:
-                    continue
-                if id(sp) in _sq_sph_down \
-                        or id(sp) in _sq_patch_down:
-                    continue
-                ctr = sp["center"]
-                if ctr is None:
-                    continue
-                _done = False
-                for _lvl in (1, 2):
-                    if _done:
-                        break
-                    _wf = COND["adapt_l1"] if _lvl == 1 else COND["adapt_l2"]
-                    if sp["ball"]:
-                        _win = max(COND["v56_win_min"],
-                                   COND["v56_win_factor"]
-                                   * sp["radius"]) * _wf
-                        _lim = max(COND["v56_len_min"],
-                                   COND["v56_len_factor"]
-                                   * sp["radius"]) * _wf
-                        _cand = []
-                        for e in sharp_edges:
-                            if e.Tag in claimed_tags:
-                                continue
-                            _tg = edge_face_tags(
-                                self.uf, e)
-                            if len(_tg) != 2:
-                                continue
-                            _md = edge_midpoint(e)
-                            if _md is None:
-                                continue
-                            if _is_original(_tg, _md, e):
-                                continue
-                            # v101 (case S7): locality --
-                            # an escalated patch claim must
-                            # still border the patch's own
-                            # neighbourhood (the footprint
-                            # allowed set: the round's
-                            # neighbours and their
-                            # neighbours). Without it, a
-                            # corner patch whose own segment
-                            # the strict passes missed roamed
-                            # 0.6-0.7 mm away on
-                            # PM261073-M05 and blended the
-                            # frustum chamfer's sharp edge,
-                            # leaving spurious R faces in
-                            # the chamfer's place.
-                            _al = _allowed_by_tag.get(
-                                sp["tag"])
-                            if _al is not None and not (
-                                    _tg[0] in _al
-                                    or _tg[1] in _al):
-                                continue
-                            _dd = math.sqrt(sum(
-                                (_md[i] - ctr[i]) ** 2
-                                for i in range(3)))
-                            if _dd > _win:
-                                continue
-                            if _elen(e) > _lim:
-                                continue
-                            if _axis_gate(sp, _md):
-                                continue
-                            _cand.append((_dd, e, _md))
-                        _cand.sort(key=lambda t: t[0])
-                        _take = _cand[:1]
-                    else:
-                        _win = sp["win"] * (1.0
-                                            if _lvl == 1
-                                            else COND["adapt_pair_win"])
-                        _cand = []
-                        for e in sharp_edges:
-                            if e.Tag in claimed_tags:
-                                continue
-                            _tg = edge_face_tags(
-                                self.uf, e)
-                            if len(_tg) != 2:
-                                continue
-                            if sp["pair"] is None \
-                                    or (sp["pair"][0]
-                                        not in _tg
-                                        and sp["pair"][1]
-                                        not in _tg):
-                                continue
-                            _md = edge_midpoint(e)
-                            if _md is None:
-                                continue
-                            if _is_original(_tg, _md, e):
-                                continue
-                            _dd = math.sqrt(sum(
-                                (_md[i] - ctr[i]) ** 2
-                                for i in range(3)))
-                            if _dd > _win:
-                                continue
-                            _both = 0 if (
-                                sp["pair"][0] in _tg
-                                and sp["pair"][1]
-                                in _tg) else 1
-                            _cand.append((_both, _dd,
-                                          e, _md))
-                        _cand.sort(key=lambda t: (t[0],
-                                                  t[1]))
-                        _take = [(c[1], c[2], c[3])
-                                 for c in _cand[:2]]
-                    for _dd, e, _md in _take:
-                        claimed_tags.add(e.Tag)
-                        sp["claimed"] += 1
-                        pairs.append((e, sp["radius"], sp))
-                        self.log(
-                            "自动适应 L{0}：R{1:.3f} "
-                            "{2} 放宽后认领 | 边长 "
-                            "{3:.3f} | 中点 ({4:.2f}, "
-                            "{5:.2f}, {6:.2f}) | 圆角"
-                            "中心 ({7:.2f}, {8:.2f}, "
-                            "{9:.2f})".format(
-                                _lvl, sp["radius"],
-                                "角部" if sp["ball"]
-                                else "直圆角",
-                                _elen(e), _md[0], _md[1],
-                                _md[2], ctr[0], ctr[1],
-                                ctr[2]))
-                        _done = True
-                    if _done:
-                        adapt_count += 1
-
-            # v193 (case S15; user's direction
-            # 2026-12-04 04:24: "参照右边，右边是
-            # 成功的"): mirror-reference claim repair,
-            # SQUARE_NEW only. His connector electrodes
-            # are very often mirror-symmetric; when the
-            # live specs' centres confirm a symmetry
-            # plane (a global axis plane mapping >= 90%
-            # of spec centres onto a same-radius twin),
-            # a spec whose claim is MISSING or SUSPECT
-            # (a claimed midpoint implausibly far from
-            # its centre -- the NEW-FX left rim segment
-            # claimed a slanted plane's diagonal edge
-            # 0.245 from its centre while its mirror
-            # twin on the successful right end claimed
-            # at 0.054) borrows the twin's PROVEN claim:
-            # unclaim the suspect edge, reflect the
-            # twin's claimed midpoint across the plane,
-            # and claim the real edge sitting there.
-            # No symmetry or no proven twin -> nothing
-            # changes.
-            if mode == "SQUARE_NEW":
-                _cents = [sp for sp in live_specs
-                          if sp["center"] is not None
-                          and sp.get("sph_ctr") is None
-                          and id(sp)
-                          not in _sq_patch_down]
-                if len(_cents) >= 4:
-                    _claims0 = {}
-                    for (_e, _r, _sp) in pairs:
-                        _mm = edge_midpoint(_e)
-                        if _mm is not None:
-                            _claims0.setdefault(
-                                id(_sp), []).append(_mm)
-
-                    def _cdist(a, b):
-                        return math.sqrt(sum(
-                            (a[i] - b[i]) ** 2
-                            for i in range(3)))
-
-                    def _suspect(_sp):
-                        _ms = _claims0.get(id(_sp), [])
-                        if not _ms:
-                            return True
-                        return any(
-                            _cdist(_mm, _sp["center"])
-                            > max(0.12,
-                                  2.4 * _sp["radius"])
-                            for _mm in _ms)
-
-                    for _ax in range(3):
-                        _vals = sorted(
-                            sp["center"][_ax]
-                            for sp in _cents)
-                        _mp = (_vals[0] + _vals[-1]) / 2.0
-
-                        def _refl(p, _ax=_ax, _mp=_mp):
-                            q = list(p)
-                            q[_ax] = 2.0 * _mp - q[_ax]
-                            return q
-
-                        def _twin(_sp, _refl=_refl):
-                            _rp = _refl(_sp["center"])
-                            for _o in _cents:
-                                if _o is _sp:
-                                    continue
-                                if abs(_o["radius"]
-                                       - _sp["radius"]) \
-                                        > 0.001:
-                                    continue
-                                if _cdist(
-                                        _rp,
-                                        _o["center"]) \
-                                        <= 0.02:
-                                    return _o
-                            return None
-
-                        _nok = sum(
-                            1 for sp in _cents
-                            if _twin(sp) is not None)
-                        if _nok < 0.9 * len(_cents):
-                            continue
-                        _fixed = 0
-                        for sp in _cents:
-                            if not _suspect(sp):
-                                continue
-                            _tw = _twin(sp)
-                            if _tw is None \
-                                    or _suspect(_tw):
-                                continue
-                            # unclaim suspect edges
-                            _keep = []
-                            for (_e, _r, _sp2) in pairs:
-                                if _sp2 is sp:
-                                    claimed_tags.discard(
-                                        _e.Tag)
-                                else:
-                                    _keep.append(
-                                        (_e, _r, _sp2))
-                            pairs[:] = _keep
-                            sp["claimed"] = 0
-                            for _mm in _claims0.get(
-                                    id(_tw), []):
-                                _tp = _refl(_mm)
-                                _best = None
-                                _bd = 0.06
-                                for e in sharp_edges:
-                                    if e.Tag in claimed_tags:
-                                        continue
-                                    _tg = edge_face_tags(
-                                        self.uf, e)
-                                    if len(_tg) != 2:
-                                        continue
-                                    _md = edge_midpoint(e)
-                                    if _md is None:
-                                        continue
-                                    if _is_original(
-                              

@@ -1,4 +1,1304 @@
-                    != "sphere":
+                                # round consumed, later
+                                # restore failed).
+                                # Face-delta guard +
+                                # rollback to dumb.
+                                _fb = sum(
+                                    len(_b.GetFaces())
+                                    for _b in
+                                    bodies.values()
+                                    if _b is not None)
+                                apply_reblends(
+                                    work, _chain,
+                                    manual_settings=True,
+                                    seed_edges=[_seed[0]],
+                                    seed_radius=_bsp[
+                                        "radius"])
+                                _fa = sum(
+                                    len(_b.GetFaces())
+                                    for _b in
+                                    bodies.values()
+                                    if _b is not None)
+                                # v213 (photo): guard
+                                # rollback lost the R;
+                                # accept propagation,
+                                # prune stale pairs
+                                # below instead.
+                                if _fa - _fb > \
+                                        len(_chain) + 1:
+                                    lines.append(
+                                        "角部链式倒圆：相切"
+                                        "传播 {0} 面，接受"
+                                        "并清理失效认领边"
+                                        .format(_fa - _fb))
+                                _n = len(_chain)
+                                lines.append(
+                                    "角部链式倒圆：单种子"
+                                    "相切法（手工 journal）")
+                            except Exception as _texc:
+                                lines.append(
+                                    "角部链式倒圆：单种子相切"
+                                    "失败（{0}），走哑规则"
+                                    .format(_texc))
+                                _n = apply_reblends(
+                                    work, _chain,
+                                    manual_settings=True)
+                        except Exception as _exc:
+                            lines.append(
+                                "角部链式倒圆失败（{0}），"
+                                "走常规恢复".format(_exc))
+                            _n = 0
+                        if _n:
+                            _live_etags = set()
+                            for _b in bodies.values():
+                                if _b is None:
+                                    continue
+                                try:
+                                    for _e in _b.GetEdges():
+                                        _live_etags.add(
+                                            _e.Tag)
+                                except Exception:
+                                    pass
+                            pairs = [
+                                _pr for _pr in pairs
+                                if _pr[0].Tag not in
+                                _ctags
+                                and (not _live_etags
+                                     or _pr[0].Tag in
+                                     _live_etags)]
+                            lines.append(
+                                "角部链式倒圆完成：{0} 条"
+                                "边一次成型".format(_n))
+                            if self._sphere_present(
+                                    bodies, _bc,
+                                    _bsp["radius"]):
+                                lines.append(
+                                    "角部链式倒圆：球面"
+                                    "已检出")
+                                _bsp["chain_done"] = True
+            _pair_groups = [pairs]
+            if mode == "SQUARE_NEW":
+                _zone_map = {}
+                for _zr in round_recs:
+                    _zone_map[_zr["face"].Tag] = \
+                        _zr.get("zone", "top")
+                def _pair_zone(_pr):
+                    _sp = _pr[2]
+                    if _sp is None or _sp.get("ball"):
+                        return "top"
+                    return _zone_map.get(_sp["tag"], "top")
+                _pair_groups = [
+                    [_pr for _pr in pairs
+                     if _pair_zone(_pr) == "side"],
+                    [_pr for _pr in pairs
+                     if _pair_zone(_pr) == "top"]]
+                _pair_groups = [g for g in _pair_groups if g]
+            _cl_member_tags = set()
+            if mode == "SQUARE_NEW" and (
+                    _sq_sph_down or _sq_patch_down):
+                # v186 (case S15): corner clusters. The
+                # rounds neighbouring one stood-down
+                # sphere restore in ONE blend feature,
+                # ahead of the zone groups, so the
+                # kernel solves the corner jointly and
+                # the sphere patch forms true --
+                # sequential features left cylinder
+                # roll-overs on NEW-FX. Clusters merge
+                # where they share a round (a rim
+                # segment between two corner spheres).
+                _down = [_sp for _sp in live_specs
+                         if id(_sp) in _sq_sph_down
+                         or id(_sp) in _sq_patch_down]
+                # v187 (case S15): membership from the
+                # pipeline's maintained adjacency map
+                # (nbrs_by_tag), unioned with the spec's
+                # own nbr_tags. The v186 field run
+                # formed FOUR clusters instead of two:
+                # the shared rim segments never matched
+                # through spec nbr_tags alone, so no
+                # corner's three rounds ever shared one
+                # feature and the spheres formed 0/4
+                # again. Membership is traced per
+                # cluster so a mismatch is visible.
+                # v188 (case S15): the v187 trace
+                # showed each sphere matching ONLY its
+                # vertical round -- the rim segments
+                # are short faces whose specs carry
+                # pair=None (patch-form specs, claimed
+                # through the footprint path), so the
+                # pair-only filter dropped them.
+                # Membership now accepts any non-ball
+                # round spec adjacent to the sphere;
+                # its claimed edge (however claimed)
+                # joins the cluster group.
+                # v189 (case S15): third adjacency
+                # source -- the pre-delete snapshot of
+                # EVERY body edge (orig_edges, tag
+                # pairs), which no parameter-removal
+                # stage ever remaps. The v187/v188
+                # traces showed the maintained map and
+                # the spec records both reporting only
+                # the vertical round per sphere; the
+                # snapshot is the ground truth of the
+                # original topology. Per-source counts
+                # are traced so the broken source is
+                # visible either way.
+                _orig_adj = {}
+                for _ok_key, _omid, _ov in orig_edges:
+                    _orig_adj.setdefault(
+                        _ok_key[0], set()).add(_ok_key[1])
+                    _orig_adj.setdefault(
+                        _ok_key[1], set()).add(_ok_key[0])
+                _member_tags = []
+                for _sp in _down:
+                    _a1 = set(
+                        nbrs_by_tag.get(_sp["tag"], set()))
+                    _a2 = set(_sp.get("nbr_tags") or [])
+                    _a3 = set(
+                        _orig_adj.get(_sp["tag"], set()))
+                    _adj = _a1 | _a2 | _a3
+                    # v190 (case S15): the v189 trace
+                    # acquitted all three adjacency
+                    # sources (3-4 neighbours each) --
+                    # the FILTER was the culprit again:
+                    # the short rim segments are
+                    # patch-form specs with ball=True,
+                    # so "not ball" dropped them.
+                    # Members are all adjacent round
+                    # specs that are not themselves
+                    # true spheres (sph_ctr is None),
+                    # pair-form or patch-form alike.
+                    _mt = [
+                        _t for _t in _adj
+                        if _t in spec_by_tag
+                        and _t != _sp["tag"]
+                        and spec_by_tag[_t].get(
+                            "sph_ctr") is None]
+                    _member_tags.append(_mt)
+                    _sc = _sp.get("center")
+                    lines.append(
+                        "角部 ({0})：邻接 维护图 {1} / "
+                        "规格 {2} / 原始边 {3}，入簇 {4} 个"
+                        .format(
+                            ("{0:.2f}, {1:.2f}, {2:.2f}"
+                             .format(_sc[0], _sc[1], _sc[2]))
+                            if _sc else "-",
+                            len(_a1), len(_a2), len(_a3),
+                            len(_mt)))
+                _roots = list(range(len(_down)))
+
+                def _find(_x):
+                    while _roots[_x] != _x:
+                        _roots[_x] = _roots[_roots[_x]]
+                        _x = _roots[_x]
+                    return _x
+
+                _tag_owner = {}
+                for _si, _mt in enumerate(_member_tags):
+                    for _t in _mt:
+                        if _t in _tag_owner:
+                            _ra = _find(_si)
+                            _rb = _find(_tag_owner[_t])
+                            if _ra != _rb:
+                                _roots[_ra] = _rb
+                        else:
+                            _tag_owner[_t] = _si
+                _cl_map = {}
+                for _si, _mt in enumerate(_member_tags):
+                    _cl_map.setdefault(
+                        _find(_si), set()).update(_mt)
+                _cl_groups = []
+                _used = set()
+                for _tags in _cl_map.values():
+                    _cl_member_tags.update(_tags)
+                for _tags in _cl_map.values():
+                    _grp = [_pr for _pr in pairs
+                            if _pr[2] is not None
+                            and _pr[2]["tag"] in _tags]
+                    if _grp:
+                        _cl_groups.append(_grp)
+                        _used.update(
+                            _pr[0].Tag for _pr in _grp)
+                for _gi, _grp in enumerate(_cl_groups):
+                    _cs = []
+                    for _pr in _grp:
+                        _cc = _pr[2].get("center")
+                        if _cc:
+                            _cs.append(
+                                "({0:.2f}, {1:.2f}, "
+                                "{2:.2f})".format(
+                                    _cc[0], _cc[1], _cc[2]))
+                    lines.append(
+                        "角部簇 {0}：成员圆角 {1} 个 "
+                        "{2}".format(
+                            _gi + 1, len(_grp),
+                            " ".join(_cs)))
+                if _cl_groups:
+                    _pair_groups = [
+                        [_pr for _pr in _g
+                         if _pr[0].Tag not in _used]
+                        for _g in _pair_groups]
+                    _pair_groups = [
+                        g for g in _pair_groups if g]
+                    _pair_groups = (_cl_groups
+                                    + _pair_groups)
+                    lines.append(
+                        "方形缩放：角部簇 {0} 组先行成组"
+                        "恢复（角部共同形成）".format(
+                            len(_cl_groups)))
+            # v129 diagnostic (case S11): the frustum
+            # cluster's claimed edges, on record.
+            for _pr in pairs:
+                _sp = _pr[2]
+                if _sp is None or not _sp.get("center"):
+                    continue
+                if _sp["tag"] not in _cl_member_tags:
+                    continue
+                _cc = _sp["center"]
+                _em = edge_midpoint(_pr[0])
+                lines.append(
+                    "认领[簇] R{0:.3f} | 中心 ({1}) | 边中点 "
+                    "({2}) | 边长 {3:.2f}".format(
+                        _pr[1],
+                        "{0:.2f}, {1:.2f}, {2:.2f}".format(
+                            _cc[0], _cc[1], _cc[2]),
+                        ("{0:.2f}, {1:.2f}, {2:.2f}".format(
+                            _em[0], _em[1], _em[2]))
+                        if _em else "-",
+                        _elen(_pr[0])))
+            # v142: snapshot every claimed restore edge's
+            # midpoint/length BEFORE the blend cascade.
+            # A successful neighbour blend can consume a
+            # claimed edge object; the dead reference then
+            # fails with "未定义目标实体" even though a
+            # geometrically identical edge exists on the
+            # current body. The cascade re-finds such edges
+            # from this snapshot (the S13 remedy, applied
+            # to rounds).
+            _pair_snap = {}
+            for _pg in _pair_groups:
+                for _pr in _pg:
+                    try:
+                        _pair_snap[_pr[0].Tag] = (
+                            edge_midpoint(_pr[0]),
+                            _elen(_pr[0]))
+                    except Exception:
+                        pass
+
+            def _refind_pair(_pr):
+                _snap = _pair_snap.get(_pr[0].Tag)
+                if not _snap or _snap[0] is None:
+                    return None
+                _mid0, _len0 = _snap
+                _best = None
+                _bestd = 0.25
+                for _bk in bodies:
+                    _bb = bodies[_bk]
+                    if _bb is None:
+                        continue
+                    try:
+                        _bfs = _bb.GetFaces()
+                    except Exception:
+                        continue
+                    for _f in _bfs:
+                        try:
+                            _fes = _f.GetEdges()
+                        except Exception:
+                            continue
+                        for _e in _fes:
+                            try:
+                                if _e.Tag in _pair_snap \
+                                        and _e.Tag != _pr[0].Tag:
+                                    continue
+                            except Exception:
+                                pass
+                            _m = edge_midpoint(_e)
+                            if _m is None:
+                                continue
+                            _d = math.sqrt(sum(
+                                (_m[i] - _mid0[i]) ** 2
+                                for i in range(3)))
+                            if _d > _bestd:
+                                continue
+                            if _len0:
+                                _l = _elen(_e)
+                                if _l < 0.35 * _len0 \
+                                        or _l > 3.0 * _len0:
+                                    continue
+                            _best = _e
+                            _bestd = _d
+                if _best is None:
+                    return None
+                return (_best, _pr[1], _pr[2])
+
+            for pairs in _pair_groups:
+                if pairs:
+                    # All restored rounds go into the grouped
+                    # blend at once (one feature per radius
+                    # inside apply_reblends), so corners where
+                    # edges meet form proper corner patches.
+                    # Auto-adaptation, blend stage (v75): a
+                    # grouped-blend failure is a KNOWN problem
+                    # with known remedies -- retry split by
+                    # level, then per edge -- until it
+                    # completes or the remedies run out.
+                    # v143, case C13: corner-patch specs
+                    # (ball=True -- spheres and small blend
+                    # patches) whose claimed edge is a short
+                    # connector stub (< 1.2x radius) are held
+                    # OUT of the grouped blend. In SQUARE
+                    # these specs claim nothing and the ball
+                    # forms as the corner solution of the
+                    # neighbouring rounds' grouped blend; in
+                    # CIRCLE the stub went in, the group
+                    # failed on it, and the per-edge retries
+                    # could not terminate the blend either
+                    # (field logs 2026-11-30). The stubs are
+                    # resolved after the cascade: formed-by-
+                    # neighbours first (geometric check, the
+                    # deferred_balls test), their own stub
+                    # edge only as a last resort.
+                    _stub_pairs = []
+                    _main_pairs = []
+                    for _pr in pairs:
+                        _sp = _pr[2]
+                        # v147: when the corner's
+                        # chamfers were deferred (ball
+                        # corner, rounds first), do NOT
+                        # hold the ball stubs out of the
+                        # grouped blend -- with no
+                        # chamfer face to terminate
+                        # against, the neighbouring
+                        # rounds' blends cannot
+                        # terminate at the corner vertex
+                        # without the stub edge in the
+                        # same feature (v146 circle log:
+                        # "不能终止圆角面。添加相邻的相
+                        # 切边或顶点的所有边"). The stub
+                        # hold-out stays for the
+                        # chamfers-first state it was
+                        # built for (v142/v143).
+                        if _sp is not None \
+                                and _sp.get("ball") \
+                                and not _ball_defer \
+                                and _elen(_pr[0]) \
+                                < 1.2 * _pr[1]:
+                            _stub_pairs.append(_pr)
+                        else:
+                            _main_pairs.append(_pr)
+                    if _stub_pairs:
+                        _stub_msg = (
+                            "自动适应：角部短连接边 {0} 条"
+                            "暂不入组，先由相邻圆角成组形成"
+                            "角部".format(len(_stub_pairs)))
+                        self.log(_stub_msg)
+                        lines.append(_stub_msg)
+                        adapt_count += 1
+                        pairs = _main_pairs
+                    _pre_restored = 0
+                    # v198 (case C26): the >= 8 claim
+                    # threshold kept SMALL closed-ring
+                    # bodies out of the tangent route
+                    # entirely -- the NEW-FX teeth
+                    # (5 claims, 2 sphere corners)
+                    # never attempted the user's own
+                    # recorded restore, fell to the
+                    # dumb cascade, and their corners
+                    # closed by cylinder intersection.
+                    # A body with >= 2 true-sphere
+                    # corners IS the closed-ring
+                    # signature (the chain stand-down
+                    # gate already uses it); the
+                    # face-count cap + rollback inside
+                    # remains the runaway guard.
+                    _n_sph_pre = len([
+                        _sp for _sp in live_specs
+                        if _sp.get("ball")
+                        and _sp.get("sph_ctr")
+                        is not None])
+                    if mode == "CIRCLE" and (
+                            len(pairs)
+                            + len(_stub_pairs) >= 8
+                            or _n_sph_pre >= 2):
+                        # v177 (case C16): a claim network
+                        # of closed rings restores the
+                        # user's own way (journal 2,
+                        # PM241249-B05 solid 2): ONE
+                        # tangent rule, a few spread seeds,
+                        # the dominant radius -- the
+                        # kernel's propagation walks the
+                        # rings and terminates the corner
+                        # spheres/tori itself, which the
+                        # dumb enumeration cannot do (v176
+                        # solid 2: grouped blend failed,
+                        # 9 per-edge failures, 5 of 6
+                        # corner spheres never formed).
+                        # His rule allows tangent chains
+                        # for closed loops only. The gate
+                        # is the deleted set's sphere
+                        # corners plus the claim graph's
+                        # cycle fraction: corner spheres
+                        # have no claimable edge of their
+                        # own and form only when the blend
+                        # terminates across the corner --
+                        # exactly what the ring propagation
+                        # does and the dumb enumeration
+                        # cannot (v176 solid 2). Solid 1
+                        # deletes no sphere corner, so it
+                        # never enters here and keeps the
+                        # proven dumb grouped blend. The
+                        # result is verified by face-count
+                        # delta with rollback on overshoot
+                        # (the v173 lesson: unverified
+                        # tangent rolled over the whole
+                        # body).
+                        _frac, _ncyc, _ne = \
+                            _claim_cycle_fraction(
+                                pairs + _stub_pairs)
+                        _n_sph = len([
+                            _sp for _sp in live_specs
+                            if _sp.get("ball")
+                            and _sp.get("sph_ctr")
+                            is not None])
+                        _gate_msg = (
+                            "闭环判定：认领边 {0} 条，环上"
+                            " {1} 条（{2:.0%}），球面角"
+                            " {3} 个".format(
+                                _ne, _ncyc, _frac, _n_sph))
+                        self.log(_gate_msg)
+                        lines.append(_gate_msg)
+                        if _n_sph >= 2:
+                            # v179 (case C18): the gate is
+                            # the DELETED SET's signature
+                            # (>= 2 sphere corners -- the
+                            # closed-ring body's mark), no
+                            # longer the claim graph's
+                            # cycle fraction. Field proof
+                            # (v178, solid 2): the stub
+                            # split ran first and cut the
+                            # claim set to 7, so the v177
+                            # gate was never even
+                            # evaluated; and the fraction
+                            # measures the post-chain
+                            # remainder graph, not the
+                            # shape. The fraction stays in
+                            # the log line as information.
+                            # The face-count cap + rollback
+                            # remains the runaway guard
+                            # (the v173 lesson).
+                            _radii = {}
+                            for _pr in pairs:
+                                _radii.setdefault(
+                                    round(_pr[1], 3),
+                                    []).append(_pr)
+                            _r_dom = max(
+                                _radii,
+                                key=lambda _r: len(
+                                    _radii[_r]))
+                            _pool = [_pr for _pr in
+                                     pairs + _stub_pairs
+                                     if abs(_pr[1] - _r_dom)
+                                     <= 0.0025]
+                            _seeds = _spread_seed_edges(
+                                _pool)
+                            if _seeds and len(_pool) >= 3:
+                                _n_pool_specs = len({
+                                    id(_pr[2])
+                                    for _pr in _pool
+                                    if _pr[2] is not None})
+                                _cap = (_n_pool_specs
+                                        + len(deferred_balls)
+                                        + 8)
+                                _nf0 = sum(
+                                    len(_b.GetFaces())
+                                    for _b in
+                                    bodies.values())
+                                _sess = self.session
+                                _mk = _sess.SetUndoMark(
+                                    NXOpen.Session
+                                    .MarkVisibility
+                                    .Invisible,
+                                    "LUX tangent attempt")
+                                _tan_ok = False
+                                _df = 0
+                                try:
+                                    apply_reblends(
+                                        work, _pool,
+                                        tangent=True,
+                                        manual_settings=True,
+                                        log=self.log,
+                                        seed_edges=_seeds,
+                                        seed_radius=_r_dom)
+                                    _nf1 = sum(
+                                        len(_b.GetFaces())
+                                        for _b in
+                                        bodies.values())
+                                    _df = _nf1 - _nf0
+                                    if 0 < _df <= _cap:
+                                        _tan_ok = True
+                                    else:
+                                        _over_msg = (
+                                            "相切成组倒圆面数"
+                                            "异常（+{0}，上限"
+                                            " {1}），回滚改走"
+                                            "逐边组".format(
+                                                _df, _cap))
+                                        self.log(_over_msg)
+                                        lines.append(_over_msg)
+                                except Exception as _exc:
+                                    _tfail_msg = (
+                                        "相切成组倒圆失败"
+                                        "（{0}），回滚改走"
+                                        "逐边组".format(
+                                            _exc))
+                                    self.log(_tfail_msg)
+                                    lines.append(_tfail_msg)
+                                if _tan_ok:
+                                    _pre_restored = \
+                                        len(_pool)
+                                    _pool_ids = {
+                                        id(_q)
+                                        for _q in _pool}
+                                    pairs = [
+                                        _pr for _pr in pairs
+                                        if id(_pr)
+                                        not in _pool_ids]
+                                    _stub_pairs = [
+                                        _pr for _pr
+                                        in _stub_pairs
+                                        if id(_pr)
+                                        not in _pool_ids]
+                                    _tok_msg = (
+                                        "相切成组倒圆完成："
+                                        "种子 {0} 条（R{1}），"
+                                        "面数 +{2}".format(
+                                            len(_seeds),
+                                            _r_dom, _df))
+                                    self.log(_tok_msg)
+                                    lines.append(_tok_msg)
+                                    try:
+                                        _sess.DeleteUndoMark(
+                                            _mk)
+                                    except Exception:
+                                        pass
+                                else:
+                                    try:
+                                        _sess.UndoToMark(
+                                            _mk, None)
+                                    except Exception:
+                                        pass
+                                    try:
+                                        _sess.DeleteUndoMark(
+                                            _mk)
+                                    except Exception:
+                                        pass
+                    _restored = None
+                    _cascaded = False
+                    _tan_full = False
+                    if _pre_restored and not pairs:
+                        _restored = _pre_restored
+                        _tan_full = True
+                    if _restored is None:
+                        try:
+                            # v174 (case C14f): in CIRCLE the
+                            # grouped blend is the user's
+                            # re-recorded manual restore
+                            # (journal 2, 2026-12-03): DUMB
+                            # rules on exactly the claimed
+                            # edges -- his 14 dumb edges match
+                            # the program's 14 claims edge for
+                            # edge -- with his dialog's builder
+                            # settings. NO tangent propagation:
+                            # "不是封闭的型腔，不要用相切曲线"
+                            # (v173's tangent grouped blend
+                            # rolled over the whole body: 69
+                            # faces, volume grew past the
+                            # original). The cascade below is
+                            # the fallback, as before.
+                            _restored = apply_reblends(
+                                work, pairs,
+                                tangent=False,
+                                manual_settings=(
+                                    mode in ("CIRCLE", "SQUARE_NEW")),
+                                log=(self.log
+                                     if mode == "CIRCLE"
+                                     else None))
+                        except Exception as exc:
+                            _gf_msg = (
+                                "自动适应：整组倒圆失败"
+                                "（{0}），按层拆分重试"
+                                .format(exc))
+                            self.log(_gf_msg)
+                            lines.append(_gf_msg)
+                            adapt_count += 1
+                            _cascaded = True
+                    # v198 (case C26): with-stubs
+                    # retry. The stub hold-out
+                    # (v147) was built for a
+                    # chamfer-deferred state; on the
+                    # NEW-FX teeth (no chamfers at
+                    # all) it stripped the group to
+                    # the 3 rim edges, and that group
+                    # fails with blend overlap --
+                    # while the user's manual blend
+                    # of the same post-offset body
+                    # succeeds (his STEP, 2026-12-04:
+                    # rims restored, corners closed
+                    # by small blend patches). His
+                    # feature evidently carries the
+                    # corner's own edges too (NX's
+                    # own error text: "add all edges
+                    # at the vertex"). Retry the
+                    # group WITH this group's stub
+                    # pairs before any splitting.
+                    if _restored is None \
+                            and mode == "CIRCLE" \
+                            and _stub_pairs:
+                        try:
+                            _wn = apply_reblends(
+                                work,
+                                pairs + _stub_pairs,
+                                tangent=False,
+                                manual_settings=True,
+                                log=self.log)
+                        except Exception:
+                            _wn = 0
+                        if _wn and _wn >= len(pairs) \
+                                + len(_stub_pairs):
+                            _restored = _wn
+                            pairs = pairs + _stub_pairs
+                            _stub_pairs = []
+                            adapt_count += 1
+                            lines.append(
+                                "自动适应：去桩整组失败，"
+                                "带角部短连接边整组重试"
+                                "成功（{0} 条边）"
+                                .format(_wn))
+                    # v197 (case C26): rounds-only
+                    # retry. On the NEW-FX teeth the
+                    # grouped blend of all 5 claims
+                    # failed with "blend faces
+                    # overlap": the pool carried the
+                    # two true-sphere patches' 0.03
+                    # connector stubs, and a 0.03 edge
+                    # cannot carry an R0.05 blend --
+                    # the stubs poison the group. The
+                    # sphere corner is the kernel's
+                    # simultaneous corner solution of
+                    # its three rounds (Parasolid FD:
+                    # a piece of sphere at the vertex),
+                    # never a blend of the patch's own
+                    # rim stub -- square's clusters
+                    # (v186+) never include stub pairs
+                    # for exactly this reason, and
+                    # their spheres survive. Retry the
+                    # group with ONLY the real round
+                    # pairs; the ball specs are then
+                    # judged by formation (strict
+                    # verdict + backstop gate).
+                    if _restored is None \
+                            and mode == "CIRCLE":
+                        _stub_ps = [
+                            _pr for _pr in pairs
+                            if _pr[2] is not None
+                            and _pr[2].get("sph_ctr")
+                            is not None]
+                        _round_ps = [
+                            _pr for _pr in pairs
+                            if _pr not in _stub_ps]
+                        if _stub_ps and len(_round_ps) >= 2:
+                            try:
+                                _rn = apply_reblends(
+                                    work, _round_ps,
+                                    tangent=False,
+                                    manual_settings=True,
+                                    log=self.log)
+                            except Exception:
+                                _rn = 0
+                            if _rn and _rn >= len(
+                                    _round_ps):
+                                _restored = _rn
+                                pairs = _round_ps
+                                adapt_count += 1
+                                lines.append(
+                                    "自动适应：整组含球面角"
+                                    "短桩边，去桩成组重试"
+                                    "成功（{0} 条圆角边，角部"
+                                    "由成组角部解形成）"
+                                    .format(_rn))
+                    _cascade_pairs = pairs
+                    if _restored is None \
+                            and mode == "CIRCLE" \
+                            and len(pairs) >= 4:
+                        # v179 (case C18): cluster-first
+                        # cascade. Field proof (solid 1
+                        # at -0.04, v177 AND v178): the
+                        # two B-spline corner patches
+                        # beside the kept ball failed
+                        # EVERY per-edge retry with
+                        # "Unable to terminate... Blend
+                        # adjacent edges first" -- even
+                        # after their neighbours were
+                        # blended -- because a corner
+                        # patch of this kind only exists
+                        # as the SIMULTANEOUS corner
+                        # solution of its cluster (the
+                        # user's manual restore is one
+                        # feature for the whole body).
+                        # Before splitting by level,
+                        # partition the claims into
+                        # shared-vertex clusters and try
+                        # each multi-pair cluster as ONE
+                        # feature; only the pairs that
+                        # still fail go on to the level /
+                        # per-edge cascade.
+                        def _cvts(_e):
+                            try:
+                                return [
+                                    (float(_v.X),
+                                     float(_v.Y),
+                                     float(_v.Z))
+                                    for _v in
+                                    _e.GetVertices()]
+                            except Exception:
+                                return []
+
+                        _parent = list(range(len(pairs)))
+
+                        def _find(_i):
+                            while _parent[_i] != _i:
+                                _parent[_i] = \
+                                    _parent[_parent[_i]]
+                                _i = _parent[_i]
+                            return _i
+
+                        _vts = [_cvts(_pr[0])
+                                for _pr in pairs]
+                        for _i in range(len(pairs)):
+                            for _j in range(
+                                    _i + 1, len(pairs)):
+                                _sh = False
+                                for _va in _vts[_i]:
+                                    for _vb in _vts[_j]:
+                                        if math.sqrt(sum(
+                                                (_va[_k]
+                                                 - _vb[_k])
+                                                ** 2
+                                                for _k
+                                                in range(
+                                                    3))) \
+                                                < 0.02:
+                                            _sh = True
+                                            break
+                                    if _sh:
+                                        break
+                                if _sh:
+                                    _ri, _rj = (_find(_i),
+                                                _find(_j))
+                                    if _ri != _rj:
+                                        _parent[_ri] = _rj
+                        _clusters = {}
+                        for _i, _pr in enumerate(pairs):
+                            _clusters.setdefault(
+                                _find(_i), []).append(_pr)
+                        _done_n = 0
+                        _remain = []
+                        _nclus_ok = 0
+                        for _cl in _clusters.values():
+                            if len(_cl) < 2:
+                                _remain.extend(_cl)
+                                continue
+                            try:
+                                _done_n += apply_reblends(
+                                    work, _cl,
+                                    manual_settings=True)
+                                _nclus_ok += 1
+                            except Exception:
+                                _remain.extend(_cl)
+                        if _nclus_ok:
+                            lines.append(
+                                "自动适应：相连簇成组倒圆"
+                                "成功 {0} 簇（角部同时解算）"
+                                .format(_nclus_ok))
+                            adapt_count += 1
+                            _cascade_pairs = _remain
+                            _cluster_done = _done_n
+                        else:
+                            _cluster_done = 0
+                    else:
+                        _cluster_done = 0
+                    if _restored is None:
+                        _by_lvl = {}
+                        for _pr in _cascade_pairs:
+                            _sp = _pr[2]
+                            _lv = 0 if (_sp is not None
+                                        and _sp["tag"]
+                                        in upper_tags) else 1
+                            _by_lvl.setdefault(
+                                _lv, []).append(_pr)
+                        _done_n = _cluster_done
+                        _left = []
+                        for _lv in sorted(_by_lvl):
+                            try:
+                                _done_n += apply_reblends(
+                                    work, _by_lvl[_lv],
+                                    manual_settings=(
+                                        mode in ("CIRCLE", "SQUARE_NEW")))
+                            except Exception:
+                                _left.extend(_by_lvl[_lv])
+                        if _left:
+                            self.log(
+                                "自动适应：按层倒圆仍有 {0} 条"
+                                "边失败，逐条重试".format(
+                                    len(_left)))
+                            adapt_count += 1
+                            _failed = []
+                            for _pr in _left:
+                                try:
+                                    _done_n += apply_reblends(
+                                        work, [_pr],
+                                        manual_settings=(
+                                            mode in ("CIRCLE", "SQUARE_NEW")))
+                                except Exception as exc2:
+                                    # v142: re-find a stale
+                                    # claimed edge
+                                    # geometrically and
+                                    # retry once before
+                                    # giving up on the spec.
+                                    _rp = _refind_pair(_pr)
+                                    if _rp is not None:
+                                        self.log(
+                                            "自动适应：圆角 "
+                                            "R{0:.3f} 恢复边已"
+                                            "失效，按几何位置"
+                                            "找回重试".format(
+                                                _pr[1]))
+                                        adapt_count += 1
+                                        try:
+                                            _done_n += \
+                                                apply_reblends(
+                                                    work, [_rp],
+                                                    manual_settings=(
+                                                        mode
+                                                        in ("CIRCLE", "SQUARE_NEW")))
+                                            continue
+                                        except Exception as exc4:
+                                            exc2 = exc4
+                                    _failed.append([_pr, exc2])
+                            if len(_failed) > 1:
+                                # v127 (case S11): corner
+                                # clusters form JOINTLY -- the
+                                # S7 lesson. A spec that
+                                # poisoned the zone group may
+                                # succeed on its own; the
+                                # cluster specs left behind
+                                # still need each other. One
+                                # regrouped retry of the
+                                # still-failed pairs before
+                                # they are reported.
+                                self.log(
+                                    "自动适应：逐条失败的圆角 "
+                                    "{0} 条成组重试（角簇成组"
+                                    "成形）".format(len(_failed)))
+                                adapt_count += 1
+                                try:
+                                    _done_n += apply_reblends(
+                                        work,
+                                        [_refind_pair(_f[0])
+                                         or _f[0]
+                                         for _f in _failed],
+                                        manual_settings=(
+                                            mode in ("CIRCLE", "SQUARE_NEW")))
+                                    _failed = []
+                                except Exception:
+                                    _still = []
+                                    for _f in _failed:
+                                        try:
+                                            _done_n += \
+                                                apply_reblends(
+                                                    work,
+                                                    [_f[0]],
+                                                    manual_settings=(
+                                                        mode
+                                                        in ("CIRCLE", "SQUARE_NEW")))
+                                        except Exception as exc3:
+                                            # v142: one
+                                            # geometric
+                                            # re-find retry
+                                            # here too.
+                                            _rp = _refind_pair(
+                                                _f[0])
+                                            if _rp is not None:
+                                                try:
+                                                    _done_n += \
+                                                        apply_reblends(
+                                                            work,
+                                                            [_rp],
+                                                            manual_settings=(
+                                                                mode
+                                                                in ("CIRCLE", "SQUARE_NEW")))
+                                                    continue
+                                                except Exception as exc5:
+                                                    exc3 = exc5
+                                            _still.append(
+                                                [_f[0], exc3])
+                                    _failed = _still
+                            if _failed and mode == "CIRCLE":
+                                # v178 (case C17): error-driven
+                                # adaptation rungs, CIRCLE only
+                                # (nx_edge_blend_study.md). The
+                                # -0.04 run on PM241249-B05
+                                # solid 1: the grouped blend
+                                # failed at the corner cluster
+                                # and the cascade's retries ran
+                                # WITHOUT the user's builder
+                                # settings (now threaded through
+                                # every call above); four
+                                # cluster rounds still failed,
+                                # and NX's own Brep error
+                                # prescribed the remedy --
+                                # "Blend adjacent edges first".
+                                # Rung 1: a second per-edge
+                                # sweep, now that the neighbours
+                                # are blended. Rung 2: vertex
+                                # clusters — the failing spec
+                                # blended in ONE feature with
+                                # the still-live specs sharing
+                                # its edge's endpoint vertices
+                                # (NX: "add all the edges of
+                                # the vertex"). Rung 3: the
+                                # same per-edge retry with
+                                # SegmentBlendFaces (healed
+                                # supports are segmented).
+                                _still = []
+                                for _pr, _e0 in _failed:
+                                    try:
+                                        _done_n += \
+                                            apply_reblends(
+                                                work,
+                                                [_refind_pair(
+                                                    _pr)
+                                                 or _pr],
+                                                manual_settings
+                                                =True)
+                                    except Exception as _e1:
+                                        _still.append(
+                                            [_pr, _e1])
+                                if len(_still) < len(_failed):
+                                    lines.append(
+                                        "自动适应：相邻边先行后"
+                                        "第二轮逐边补回 {0} 条"
+                                        .format(len(_failed)
+                                                - len(
+                                                    _still)))
+                                    adapt_count += 1
+                                _failed = _still
+
+                                def _verts(_e):
+                                    try:
+                                        return [
+                                            (float(_v.X),
+                                             float(_v.Y),
+                                             float(_v.Z))
+                                            for _v in
+                                            _e.GetVertices()]
+                                    except Exception:
+                                        return []
+
+                                def _shares_vertex(_ea,
+                                                   _eb):
+                                    for _va in _verts(_ea):
+                                        for _vb in _verts(
+                                                _eb):
+                                            if math.sqrt(
+                                                    sum(
+                                                        (_va[_i]
+                                                         - _vb[
+                                                             _i])
+                                                        ** 2
+                                                        for _i
+                                                        in range(
+                                                            3))) \
+                                                    < 0.02:
+                                                return True
+                                    return False
+
+                                _still = []
+                                for _pr, _e0 in _failed:
+                                    _clus = [_refind_pair(
+                                        _pr) or _pr]
+                                    for _q in pairs:
+                                        if _q is _pr:
+                                            continue
+                                        _rq = _refind_pair(
+                                            _q)
+                                        if _rq is None:
+                                            continue
+                                        if _shares_vertex(
+                                                _clus[0][0],
+                                                _rq[0]):
+                                            _clus.append(
+                                                _rq)
+                                    # v179 (case C18): NX's
+                                    # own prescription for
+                                    # this failure is "add
+                                    # the adjacent tangent
+                                    # edges or ALL the edges
+                                    # of the vertex" -- the
+                                    # spec-only cluster can
+                                    # be a singleton when the
+                                    # neighbours were already
+                                    # consumed by chains, so
+                                    # augment with the raw
+                                    # current edges at the
+                                    # failing edge's vertices
+                                    # (the chain phase's
+                                    # vertex augmentation,
+                                    # generalised).
+                                    _ct2 = set(
+                                        _q[0].Tag
+                                        for _q in _clus)
+                                    _nraw = 0
+                                    for _bb2 in \
+                                            bodies.values():
+                                        if _bb2 is None \
+                                                or _nraw >= 6:
+                                            continue
+                                        try:
+                                            _fs2 = \
+                                                _bb2.GetFaces()
+                                        except Exception:
+                                            continue
+                                        for _f2 in _fs2:
+                                            if _nraw >= 6:
+                                                break
+                                            try:
+                                                _es2 = \
+                                                    _f2.GetEdges()
+                                            except Exception:
+                                                continue
+                                            for _e2 in _es2:
+                                                if _e2.Tag in \
+                                                        _ct2:
+                                                    continue
+                                                if _shares_vertex(
+                                                        _clus[0][0],
+                                                        _e2):
+                                                    _clus.append(
+                                                        (_e2,
+                                                         _pr[1],
+                                                         _pr[2]))
+                                                    _ct2.add(
+                                                        _e2.Tag)
+                                                    _nraw += 1
+                                                    if _nraw >= 6:
+                                                        break
+                                    if _nraw:
+                                        lines.append(
+                                            "自动适应：顶点簇"
+                                            "补入原始边 {0} 条"
+                                            "（NX 处方：顶点的"
+                                            "所有边）".format(
+                                                _nraw))
+                                    _okc = False
+                                    if len(_clus) > 1:
+                                        try:
+                                            apply_reblends(
+                                                work, _clus,
+                                                manual_settings
+                                                =True)
+                                            _okc = True
+                                        except Exception:
+                                            _okc = False
+                                    if _okc:
+                                        _done_n += 1
+                                        lines.append(
+                                            "自动适应：顶点簇"
+                                            "成组补回圆角 "
+                                            "R{0:.3f}（中心 "
+                                            "{1}）".format(
+                                                _pr[1],
+                                                _pr[2][
+                                                    "center"]
+                                                if _pr[2]
+                                                else "-"))
+                                        adapt_count += 1
+                                    else:
+                                        _still.append(
+                                            [_pr, _e0])
+                                _failed = _still
+                                _still = []
+                                for _pr, _e0 in _failed:
+                                    try:
+                                        _done_n += \
+                                            apply_reblends(
+                                                work,
+                                                [_refind_pair(
+                                                    _pr)
+                                                 or _pr],
+                                                manual_settings
+                                                =True,
+                                                seg_faces=True,
+                                                log=lambda _m:
+                                                lines.append(
+                                                    _m))
+                                    except Exception as _e3:
+                                        _still.append(
+                                            [_pr, _e3])
+                                if len(_still) < len(_failed):
+                                    lines.append(
+                                        "自动适应：分段面倒圆"
+                                        "补回 {0} 条".format(
+                                            len(_failed)
+                                            - len(_still)))
+                                    adapt_count += 1
+                                _failed = _still
+                            for _pr, exc2 in _failed:
+                                _c = _pr[2]["center"] \
+                                    if _pr[2] else None
+                                lines.append(
+                                    "圆角 R{0:.3f} | 逐条"
+                                    "恢复仍失败（{1}）| "
+                                    "中心 ({2})".format(
+                                        _pr[1], exc2,
+                                        ("{0:.2f}, {1:.2f},"
+                                         " {2:.2f}".format(
+                                             _c[0], _c[1],
+                                             _c[2]))
+                                        if _c else "-"))
+                        _restored = _done_n
+                    if _pre_restored:
+                        # v177: fold the tangent pool
+                        # back into the restored count
+                        # and the reporting basis.
+                        if not _tan_full:
+                            _restored = (
+                                (_restored or 0)
+                                + _pre_restored)
+                        pairs = pairs + _pool
+                    if pairs and _restored is not None \
+                            and _restored >= len(pairs):
+                        total_ok += 1
+                        lines.append(
+                            "圆角已恢复：{0} 条边{1}".format(
+                                _restored,
+                                "（经自动适应）"
+                                if _cascaded else ""))
+                    elif pairs and _restored:
+                        total_ok += 1
+                        total_fail += 1
+                        lines.append(
+                            "圆角部分恢复：{0} / {1} 条边"
+                            "（经自动适应，其余见上）".format(
+                                _restored, len(pairs)))
+                    elif pairs:
+                        total_fail += 1
+                        lines.append("圆角恢复失败")
+                    if adapt_count:
+                        lines.append(
+                            "自动适应共触发 {0} 次（详情见清单）"
+                            .format(adapt_count))
+                    if _stub_pairs:
+                        # v143, case C13: resolve the held-
+                        # back corner stubs now that the
+                        # neighbouring rounds are blended.
+                        for _pr in _stub_pairs:
+                            _sp = _pr[2]
+                            _c = _sp["center"] \
+                                if _sp is not None else None
+                            _formed = False
+                            if _c is not None \
+                                    and _sp is not None \
+                                    and _sp.get("sph_ctr") \
+                                    is not None:
+                                # v198 (case C26): for a
+                                # TRUE-SPHERE stub the
+                                # loose scan below is
+                                # void -- it credits the
+                                # corner from ANY same-
+                                # radius face in the
+                                # window, and the rim
+                                # cylinder itself (R
+                                # exact, bbox centre
+                                # ~0.12 away) passes it:
+                                # that is the phantom
+                                # behind three runs of
+                                # "已核实" over
+                                # intersection-closed
+                                # corners. Strict sphere
+                                # test, then (CIRCLE)
+                                # the manual-standard
+                                # patch fit; else the
+                                # stub goes to its
+                                # individual restore
+                                # attempt and fails
+                                # honestly.
+                                _sfs = []
+                                for _bk in bodies:
+                                    _bb = bodies[_bk]
+                                    if _bb is None:
+                                        continue
+                                    try:
+                                        _sfs.extend(list(
+                                            _bb.GetFaces()))
+                                    except Exception:
+                                        continue
+                                for _f in _sfs:
+                                    _sd = sphere_data(
+                                        self.uf, _f)
+                                    if _sd is None:
+                                        continue
+                                    if abs(_sd[1]
+                                           - _pr[1]) \
+                                            > 0.01:
+                                        continue
+                                    _dd = math.sqrt(sum(
+                                        (_sd[0][i]
+                                         - _c[i]) ** 2
+                                        for i in range(
+                                            3)))
+                                    if _dd <= max(
+                                            0.15,
+                                            1.5 * _pr[1]):
+                                        _formed = True
+                                        lines.append(
+                                            "球面验收据："
+                                            "球心 ({0:.3f},"
+                                            " {1:.3f}, "
+                                            "{2:.3f}) R "
+                                            "{3:.3f}（距形"
+                                            "心 {4:.3f}）"
+                                            .format(
+                                                _sd[0][0],
+                                                _sd[0][1],
+                                                _sd[0][2],
+                                                _sd[1],
+                                                _dd))
+                                        break
+                                if not _formed \
+                                        and mode \
+                                        == "CIRCLE":
+                                    for _f in _sfs:
+                                        _fc = face_center(
+                                            self.uf, _f)
+                                        if _fc is None:
+                                            continue
+                                        if math.sqrt(sum(
+                                                (_fc[i]
+                                                 - _c[i])
+                                                ** 2
+                                                for i in
+                                                range(3))) \
+                                                > max(
+                                                    0.15,
+                                                    1.5
+                                                    * _pr[1]):
+                                            continue
+                                        _fit = \
+                                            _bspline_face_fit(
+                                                self.uf,
+                                                _f)
+                                        if _fit[0] \
+                                                != "sphere":
                                             continue
                                         if abs(_fit[1]
                                                - _pr[1]) \
@@ -589,1265 +1889,3 @@
                                 _built,
                                 "/".join(
                                     "C{0:.3f}".format(
-                                        r["chamfer"]["leg"])
-                                    for r in _members)))
-                    else:
-                        _miss = len(_members) - _built
-                        total_fail += _miss
-                        lines.append(
-                            "串联倒角恢复不完整：已恢复 "
-                            "{0}/{1}，其余 {2} 个失败".format(
-                                _built, len(_members), _miss))
-                        lines.extend(_diag)
-
-        # ---- Phase 3b: re-create the top chamfers LAST (user's
-        # order, 2026-11-18: profile rounds first, top
-        # chamfers last, as in manual modelling).
-        deleted_chamfers = [rec for rec in chamfer_recs
-                            if rec["face"].Tag in deleted_tags
-                            and rec["face"].Tag
-                            not in chamfer_done_tags
-                            and not rec["chamfer"].get("chain")]
-        chamfer_failed = []
-        _harv_skip = [0]
-        _harv_total = [0]
-        _harv_base_missing = [0]
-        _ch_groups = [deleted_chamfers]
-        if mode in ("SQUARE_NEW", "CIRCLE"):
-            # v170: CIRCLE takes the square skeleton's
-            # zone order too (side group first, serial
-            # chains, top group last). Circle's deleted
-            # chamfers are top-classified, so in
-            # practice this yields the chains-then-top
-            # order square proved on this part family.
-            def _chamfer_zone(_rec):
-                for _nt in _rec["chamfer"]["pair"]:
-                    _nr = recs.get(_nt)
-                    if (_nr is not None
-                            and _nr.get("nl") is not None
-                            and abs(_nr["nl"][2]) > 0.9):
-                        return "top"
-                return "side"
-            _ch_groups = [
-                [_r for _r in deleted_chamfers
-                 if _chamfer_zone(_r) == "side"],
-                [_r for _r in deleted_chamfers
-                 if _chamfer_zone(_r) == "top"]]
-            _ch_groups = [g for g in _ch_groups if g]
-        for deleted_chamfers in _ch_groups:
-            if (mode in ("SQUARE_NEW", "CIRCLE")
-                    and not _chains_done
-                    and deleted_chamfers
-                    and _chamfer_zone(
-                        deleted_chamfers[0]) == "top"):
-                _restore_chains()
-                _chains_done = True
-                _dump_new_faces("链后")
-            if deleted_chamfers:
-                fresh = {}
-                for bk in bodies:
-                    fbody = bodies[bk]
-                    if fbody is None:
-                        continue
-                    try:
-                        for bf in fbody.GetFaces():
-                            fresh[bf.Tag] = bf
-                    except Exception:
-                        pass
-                cpairs = []
-                for rec in deleted_chamfers:
-                    cs = rec["chamfer"]
-                    pair = cs["pair"]
-                    fa = fresh.get(pair[0])
-                    edge = None
-                    if fa is not None:
-                        edge = find_edge_between(
-                            self.uf, fa, pair[1], cs["center"])
-                    if edge is None:
-                        # v139: one pair face may have been
-                        # deleted and rebuilt under a new
-                        # tag in an earlier phase (a round
-                        # in 3a, a chain facet just before
-                        # this group), so the tag lookup
-                        # cannot match it. Resolve that side
-                        # geometrically against the restored
-                        # faces, anchored on the surviving
-                        # pair face. Only runs where the old
-                        # code skipped the chamfer outright.
-                        _anchor = fa
-                        _missing = pair[1]
-                        if fa is None:
-                            _anchor = fresh.get(pair[1])
-                            _missing = pair[0]
-                        if _anchor is not None:
-                            _mrec = recs.get(_missing)
-                            edge = edge_against_restored(
-                                self.uf, _anchor,
-                                _mrec.get("ctr0")
-                                if _mrec is not None else None,
-                                set(recs), fresh,
-                                cs["center"],
-                                max(1.5, 6.0 * cs["leg"]))
-                            if edge is not None:
-                                lines.append(
-                                    "重倒倒角 C{0:.3f} | 相邻面"
-                                    "已重建，经几何匹配找回尖边"
-                                    .format(cs["leg"]))
-                    if edge is None:
-                        if fa is None:
-                            lines.append(
-                                "重倒倒角 C{0:.3f} | 相邻面"
-                                "已消失，跳过".format(
-                                    cs["leg"]))
-                        else:
-                            lines.append(
-                                "重倒倒角 C{0:.3f} | 找不到"
-                                "尖边，跳过".format(
-                                    cs["leg"]))
-                        total_fail += 1
-                        continue
-                    mid = edge_midpoint(edge)
-                    if mid is not None and cs.get("center") is not None:
-                        dd = math.sqrt(sum(
-                            (mid[i] - cs["center"][i]) ** 2
-                            for i in range(3)))
-                        if dd > max(1.5, 6.0 * cs["leg"]):
-                            lines.append(
-                                "重倒倒角 C{0:.3f} | 候选边离原"
-                                "倒角太远（{1:.2f} mm），跳过"
-                                .format(cs["leg"], dd))
-                            total_fail += 1
-                            continue
-                    cpairs.append((edge, cs["leg"], rec))
-                if cpairs and ring_patches:
-                    _have = set()
-                    for _e, _l, _r in cpairs:
-                        try:
-                            _have.add(_e.Tag)
-                        except Exception:
-                            pass
-                    _legs_here = set(
-                        round(_l, 3)
-                        for _e, _l, _r in cpairs)
-                    _group_tags = set()
-                    for _r in deleted_chamfers:
-                        try:
-                            _group_tags.add(
-                                _r["face"].Tag)
-                        except Exception:
-                            pass
-                    for _pr in ring_patches:
-                        if round(_pr["ring_patch"], 3) \
-                                not in _legs_here:
-                            continue
-                        # v131, case S11: harvest ONLY in
-                        # the group that restores this
-                        # patch's own rim chamfers. On
-                        # PM261073-M05-CS-NEW the side
-                        # group shares the rims' leg (the
-                        # tall vertical chamfers are also
-                        # C0.050), so the harvest fired one
-                        # group early, built the rims
-                        # there, and the top group then
-                        # re-chamfered and mangled them;
-                        # the corner cones, which form as
-                        # the rim feature's own corner
-                        # solution when the arc edges ride
-                        # in the SAME call as the rim
-                        # strips, never formed.
-                        if not any(
-                                _rt in _group_tags
-                                for _rt in _pr.get(
-                                    "ring_rims", [])):
-                            continue
-                        _bf = fresh.get(_pr["ring_base"])
-                        if _bf is None:
-                            _harv_base_missing[0] += 1
-                            continue
-                        # v204 (case S9 manual record;
-                        # user 2026-12-09: top feature
-                        # blends manually, not a model
-                        # limit, follow the case
-                        # library): in CIRCLE harvest
-                        # the WHOLE ring -- every edge
-                        # of the ring base face, as in
-                        # his manual whole-loop
-                        # selection -- instead of only
-                        # edges inside a window around
-                        # each patch. The windowed set
-                        # left adjoining edges out and
-                        # NX refused the grouped
-                        # chamfer ("the adjoining edge
-                        # must also be chamfered").
-                        _win = float("inf") \
-                            if mode == "CIRCLE" else max(
-                                0.45, _pr["ring_diag"]
-                                + 3.0
-                                * _pr["ring_patch"])
-                        try:
-                            _edges = _bf.GetEdges()
-                        except Exception:
-                            continue
-                        for _e in _edges:
-                            try:
-                                if _e.Tag in _have:
-                                    continue
-                            except Exception:
-                                continue
-                            _mid = edge_midpoint(_e)
-                            if _mid is None:
-                                continue
-                            _dd = math.sqrt(sum(
-                                (_mid[i]
-                                 - _pr["ring_ctr"][i]) ** 2
-                                for i in range(3)))
-                            if _dd <= _win:
-                                # v130 (case S11): never
-                                # harvest an edge against an
-                                # already-restored RIM face
-                                # (a NEW plane at about 45
-                                # deg, |local nz| about
-                                # 0.707). In the second
-                                # chamfer group, the base's
-                                # edge against the rim
-                                # restored by the first group
-                                # was harvested and chamfered
-                                # again, cutting the rim to
-                                # a stub and leaving a
-                                # 67.5 deg bisector plane.
-                                # v131: the skip is narrowed
-                                # to that rim-like band --
-                                # edges against restored
-                                # rounds (curved) and against
-                                # restored VERTICAL chamfers
-                                # and chain facets (|nz|
-                                # about 0) stay harvestable:
-                                # the corner patches form
-                                # on them.
-                                _skip = False
-                                try:
-                                    for _ot in \
-                                            edge_face_tags(
-                                                self.uf, _e):
-                                        if _ot == _bf.Tag \
-                                                or _ot in recs:
-                                            continue
-                                        _of = fresh.get(_ot)
-                                        if _of is None:
-                                            continue
-                                        _po2 = plane_of(
-                                            self.uf, _of)
-                                        if _po2 is not None \
-                                                and 0.6 < abs(
-                                                    loc_vec(
-                                                        frame,
-                                                        _po2[1])[2]) < 0.85:
-                                            _skip = True
-                                except Exception:
-                                    pass
-                                if _skip:
-                                    _harv_skip[0] += 1
-                                    continue
-                                cpairs.append(
-                                    (_e,
-                                     _pr["ring_patch"],
-                                     None))
-                                _pr["_harv"] = _pr.get(
-                                    "_harv", 0) + 1
-                                _harv_total[0] += 1
-                                _have.add(_e.Tag)
-                if cpairs:
-                    by_leg = {}
-                    for edge, leg, rec in cpairs:
-                        by_leg.setdefault(round(leg, 3),
-                                          []).append((edge, rec))
-                    done_ch = 0
-                    # Manual order: larger leg first
-                    # (C0.100 ring before C0.050).
-                    for leg in sorted(by_leg,
-                                      reverse=True):
-                        # v208 (manual journal + photo
-                        # 2026-12-10): chamfer per tooth
-                        # loop, not one all-body group.
-                        # All-body C0.050 failed end
-                        # conditions, strips restored
-                        # per-edge, cone exact-cut then
-                        # notched fifth tooth ends and
-                        # missed R0.020 cones. Partition
-                        # by shared adjacent face (top
-                        # plane per tooth; ignore large
-                        # common faces), tangent first.
-                        _pairs_all = by_leg[leg]
-                        _parent = list(range(
-                            len(_pairs_all)))
-                        def _find(_i):
-                            while _parent[_i] != _i:
-                                _parent[_i] = _parent[
-                                    _parent[_i]]
-                                _i = _parent[_i]
-                            return _i
-                        _face_owner = {}
-                        for _i, (_e, _r) in enumerate(
-                                _pairs_all):
-                            try:
-                                _tags = edge_face_tags(
-                                    self.uf, _e)
-                            except Exception:
-                                _tags = []
-                            for _t in _tags:
-                                _of = fresh.get(_t)
-                                if _of is not None:
-                                    _bb = face_box(
-                                        self.uf, _of)
-                                    if _bb is not None and \
-                                            math.sqrt(sum(
-                                                (_bb[3 + _k]
-                                                 - _bb[_k]) ** 2
-                                                for _k in
-                                                range(3))) > 2.0:
-                                        continue
-                                if _t in _face_owner:
-                                    _a = _find(_i)
-                                    _b = _find(
-                                        _face_owner[_t])
-                                    if _a != _b:
-                                        _parent[_a] = _b
-                                else:
-                                    _face_owner[_t] = _i
-                        _comps = {}
-                        for _i in range(len(_pairs_all)):
-                            _comps.setdefault(
-                                _find(_i), []).append(
-                                    _pairs_all[_i])
-                        if len(_comps) > 1:
-                            lines.append(
-                                "倒角按齿分圈 C{0:.3f}："
-                                "{1} 圈".format(
-                                    leg, len(_comps)))
-                            for _comp in _comps.values():
-                                _sel = []
-                                for _e, _r in _comp:
-                                    if _r is None:
-                                        _rads = []
-                                        try:
-                                            for _ot in \
-                                                edge_face_tags(
-                                                    self.uf, _e):
-                                                _of = fresh.get(
-                                                    _ot)
-                                                if _of is None:
-                                                    continue
-                                                _fk = \
-                                                    face_kind_radius(
-                                                        self.uf,
-                                                        _of)
-                                                if _fk and \
-                                                    _fk[0] == \
-                                                    FT_CYLINDER \
-                                                    and _fk[1]:
-                                                    _rads.append(
-                                                        float(
-                                                            _fk[1]))
-                                        except Exception:
-                                            pass
-                                        if _rads and min(
-                                                _rads) < \
-                                                leg - 0.001:
-                                            continue
-                                    _sel.append(_e)
-                                _ok = False
-                                # v210: component with
-                                # excluded R<leg arc:
-                                # try FacesAndTrim with
-                                # arc included first so
-                                # cone forms jointly.
-                                if len(_sel) < len(_comp):
-                                    try:
-                                        done_ch += \
-                                            apply_chamfers_ex(
-                                                work,
-                                                [_e for _e, _r
-                                                 in _comp],
-                                                leg, "trim")
-                                        _ok = True
-                                        lines.append(
-                                            "倒角按齿分圈：面"
-                                            "修剪法含弧边成圈")
-                                    except Exception:
-                                        pass
-                                for _variant in (() if _ok
-                                                 else (
-                                        "tangent", None)):
-                                    try:
-                                        if _variant:
-                                            done_ch += \
-                                                apply_chamfers_ex(
-                                                    work, _sel,
-                                                    leg,
-                                                    _variant)
-                                        else:
-                                            done_ch += \
-                                                apply_chamfers(
-                                                    work, _sel,
-                                                    leg)
-                                        _ok = True
-                                        break
-                                    except Exception:
-                                        continue
-                                if not _ok:
-                                    for _e, _r in _comp:
-                                        try:
-                                            done_ch += \
-                                                apply_chamfers(
-                                                    work, [_e],
-                                                    leg)
-                                        except Exception as _ex:
-                                            if _r is None:
-                                                continue
-                                            total_fail += 1
-                                            chamfer_failed.append(
-                                                _r)
-                                            lines.append(
-                                                "重倒倒角 "
-                                                "C{0:.3f} | "
-                                                "失败（{1}）"
-                                                .format(leg,
-                                                        _ex))
-                            continue
-                        try:
-                            done_ch += apply_chamfers(
-                                work,
-                                [e for e, _r in by_leg[leg]], leg)
-                        except Exception as _grp_exc:
-                            # v201 (NEW-04 v200 circle):
-                            # one genuinely un-appliable
-                            # C0.050 edge (end conditions,
-                            # NX verbatim) failed the
-                            # whole grouped call, and the
-                            # per-edge fallback then
-                            # chamfered every rim strip
-                            # separately -- the harvested
-                            # arc edges failed silently
-                            # one by one and the cone
-                            # stations closed with plane
-                            # facets (done 15, cones 0).
-                            # Square's identical 23-edge
-                            # group succeeded in ONE
-                            # feature and all cones
-                            # formed. So: isolate the one
-                            # bad edge and retry the rest
-                            # as ONE grouped feature
-                            # (failed attempts roll back
-                            # in _commit_feature_checked);
-                            # only if no single exclusion
-                            # recovers the group does the
-                            # per-edge fallback run. The
-                            # excluded chamfer goes to
-                            # the Phase 3c adaptation
-                            # ladder as before.
-                            _recovered = False
-                            _pairs_leg = by_leg[leg]
-                            lines.append(
-                                "倒角成组 C{0:.3f} 共 {1} 条"
-                                "标准法失败（{2}），试成组"
-                                "自适应".format(
-                                    leg, len(_pairs_leg),
-                                    _grp_exc))
-                            # v202 (NEW-04 v201 circle):
-                            # no single exclusion recovered
-                            # the C0.050 group (19 edges:
-                            # 12 rim strips + 7 harvested
-                            # arcs) -- more than one edge
-                            # hits the end condition where
-                            # the offset round (R0.020) is
-                            # smaller than the chamfer leg,
-                            # and NX adds "the adjoining
-                            # edge must also be
-                            # chamfered". Per-edge
-                            # FacesAndTrim then succeeded
-                            # on the bad edges individually
-                            # (Phase 3c), so try the
-                            # adaptation constructions
-                            # GROUPED first -- trim, then
-                            # tolerance, then TwoOffsets --
-                            # keeping rim strips and
-                            # harvested arcs in ONE feature
-                            # so the cone stations form
-                            # jointly. Isolation and
-                            # per-edge remain later rungs.
-                            for _variant, _vname in (
-                                    ("tangent",
-                                     "相切整圈法"),
-                                    ("trim", "面修剪法"),
-                                    ("tol", "容差法"),
-                                    ("two", "双偏置法")):
-                                try:
-                                    # Manual journal: the
-                                    # harvested arc edge at
-                                    # the cone station is
-                                    # NEGATED from the
-                                    # chamfer selection;
-                                    # including it fails
-                                    # end conditions.
-                                    # v207 (manual journal,
-                                    # first/fifth teeth):
-                                    # exclude a harvested
-                                    # arc only when its
-                                    # current round radius
-                                    # is below the chamfer
-                                    # leg (R0.020 < C0.050,
-                                    # tooth19 negated);
-                                    # keep it when radius
-                                    # >= leg (R0.070,
-                                    # fifth tooth included
-                                    # arc edge17, success).
-                                    _sel = []
-                                    for _e, _r in \
-                                            _pairs_leg:
-                                        if _variant == \
-                                                "tangent" \
-                                                and _r is None:
-                                            _rads = []
-                                            try:
-                                                for _ot in \
-                                                    edge_face_tags(
-                                                        self.uf,
-                                                        _e):
-                                                    _of = \
-                                                        fresh.get(
-                                                            _ot)
-                                                    if _of is \
-                                                            None:
-                                                        continue
-                                                    _fk = \
-                                                        face_kind_radius(
-                                                            self.uf,
-                                                            _of)
-                                                    if _fk and \
-                                                        _fk[0] == \
-                                                        FT_CYLINDER \
-                                                        and _fk[1]:
-                                                        _rads.append(
-                                                            float(
-                                                                _fk[1]))
-                                            except Exception:
-                                                pass
-                                            if _rads and min(
-                                                    _rads) < \
-                                                    leg - 0.001:
-                                                continue
-                                        _sel.append(_e)
-                                    done_ch += \
-                                        apply_chamfers_ex(
-                                            work, _sel,
-                                            leg, _variant)
-                                except Exception:
-                                    continue
-                                _recovered = True
-                                lines.append(
-                                    "倒角成组 C{0:.3f} | "
-                                    "自动适应：{1}成组恢复"
-                                    "成功（{2} 条，过渡块随"
-                                    "整圈形成）".format(
-                                        leg, _vname,
-                                        len(_pairs_leg)))
-                                break
-                            if not _recovered and \
-                                    len(_pairs_leg) > 2:
-                                def _edge_diag(_e):
-                                    _eb = face_box(
-                                        self.uf, _e)
-                                    if _eb is None:
-                                        return 9e9
-                                    return math.sqrt(sum(
-                                        (_eb[3 + _i]
-                                         - _eb[_i]) ** 2
-                                        for _i in range(3)))
-                                _order = sorted(
-                                    range(len(_pairs_leg)),
-                                    key=lambda _i: (
-                                        _pairs_leg[_i][1]
-                                        is None,
-                                        _edge_diag(
-                                            _pairs_leg[_i][0])))
-                                for _idx in _order:
-                                    _subset = [
-                                        _e for _j, (_e, _r)
-                                        in enumerate(
-                                            _pairs_leg)
-                                        if _j != _idx]
-                                    try:
-                                        done_ch += \
-                                            apply_chamfers(
-                                                work, _subset,
-                                                leg)
-                                    except Exception:
-                                        continue
-                                    _recovered = True
-                                    _bad_edge, _bad_rec = \
-                                        _pairs_leg[_idx]
-                                    lines.append(
-                                        "倒角成组失败，隔离一条"
-                                        "边后其余 {0} 条成组恢"
-                                        "复成功（过渡块随整圈"
-                                        "形成）".format(
-                                            len(_subset)))
-                                    if _bad_rec is not None:
-                                        total_fail += 1
-                                        chamfer_failed.append(
-                                            _bad_rec)
-                                        lines.append(
-                                            "重倒倒角 "
-                                            "C{0:.3f} | 失败"
-                                            "（{1}）｜边长≈"
-                                            "{2:.2f}".format(
-                                                leg, _grp_exc,
-                                                _edge_diag(
-                                                    _bad_edge)))
-                                    else:
-                                        lines.append(
-                                            "采收边一条未能随组"
-                                            "恢复，已隔离")
-                                    break
-                            if _recovered:
-                                continue
-                            for edge, frec in by_leg[leg]:
-                                try:
-                                    done_ch += apply_chamfers(
-                                        work, [edge], leg)
-                                except Exception as exc:
-                                    if frec is None:
-                                        continue
-                                    total_fail += 1
-                                    chamfer_failed.append(frec)
-                                    eb = face_box(self.uf, edge)
-                                    elen = -1.0
-                                    if eb is not None:
-                                        elen = math.sqrt(sum(
-                                            (eb[3 + i] - eb[i]) ** 2
-                                            for i in range(3)))
-                                    lines.append(
-                                        "重倒倒角 C{0:.3f} | 失败"
-                                        "（{1}）｜边长≈{2:.2f}".format(
-                                            leg, exc, elen))
-                    if done_ch:
-                        total_ok += 1
-                        lines.append("倒角已恢复：{0} 条边"
-                                     .format(done_ch))
-            _dump_new_faces("倒角组后")
-
-        if not _chains_done:
-            _restore_chains()
-            _chains_done = True
-
-        if ring_patches:
-            lines.append(
-                "倒角圈采收：过渡块 {0} 个，采收边 "
-                "{1} 条，基面缺失 {2} 个，采收跳过 "
-                "{3} 条".format(
-                    len(ring_patches), _harv_total[0],
-                    _harv_base_missing[0],
-                    _harv_skip[0]))
-
-        _dump_new_faces("倒角后")
-
-        # ---- Phase 3c (v96, case C12; ladder completed
-        # v97): last-resort constructions for chamfers
-        # the standard build refused on end conditions.
-        # The user's standing rule (2026-11-27): keep
-        # changing the construction method until it
-        # succeeds. Ladder, all at the original C size:
-        # FacesAndTrim grouped, FacesAndTrim per edge,
-        # standard method with the builder tolerance
-        # loosened to 0.02, then TwoOffsets with both
-        # legs equal. A success un-counts the Phase 3b
-        # failure.
-        if chamfer_failed:
-            fresh = {}
-            for bk in bodies:
-                fbody = bodies[bk]
-                if fbody is None:
-                    continue
-                try:
-                    for bf in fbody.GetFaces():
-                        fresh[bf.Tag] = bf
-                except Exception:
-                    pass
-            # Collect (rec, edge) pairs first, then work
-            # down the construction ladder.
-            pending = []
-            for rec in chamfer_failed:
-                cs = rec["chamfer"]
-                fa = fresh.get(cs["pair"][0])
-                if fa is None:
-                    continue
-                edge = find_edge_between(self.uf, fa,
-                                         cs["pair"][1],
-                                         cs["center"])
-                if edge is None:
-                    continue
-                mid = edge_midpoint(edge)
-                if mid is not None and cs.get("center") is not None:
-                    dd = math.sqrt(sum(
-                        (mid[i] - cs["center"][i]) ** 2
-                        for i in range(3)))
-                    if dd > max(1.5, 6.0 * cs["leg"]):
-                        continue
-                pending.append((rec, edge))
-            if pending:
-                # Rung 1: FacesAndTrim, grouped by leg (a
-                # shared corner is resolved inside one
-                # feature).
-                by_leg = {}
-                for rec, edge in pending:
-                    by_leg.setdefault(
-                        round(rec["chamfer"]["leg"], 3),
-                        []).append((rec, edge))
-                rest = []
-                for leg in by_leg:
-                    grp = by_leg[leg]
-                    if len(grp) > 1:
-                        try:
-                            apply_chamfers_ex(
-                                work, [e for _r, e in grp],
-                                leg, "trim")
-                            for rec, _e in grp:
-                                total_fail -= 1
-                                total_ok += 1
-                                lines.append(
-                                    "重倒倒角 C{0:.3f} | "
-                                    "自动适应：面修剪法"
-                                    "（成组）恢复成功"
-                                    .format(leg))
-                            continue
-                        except Exception:
-                            pass
-                    rest.extend(grp)
-                # Rungs 2-4, per edge: FacesAndTrim,
-                # loosened tolerance, TwoOffsets.
-                for rec, edge in rest:
-                    cs = rec["chamfer"]
-                    fixed = None
-                    for variant, label in (
-                            ("trim", "面修剪法"),
-                            ("tol", "放宽容差"),
-                            ("two", "双距离法")):
-                        try:
-                            apply_chamfers_ex(
-                                work, [edge], cs["leg"],
-                                variant)
-                            fixed = label
-                            break
-                        except Exception:
-                            continue
-                    if fixed is not None:
-                        total_fail -= 1
-                        total_ok += 1
-                        lines.append(
-                            "重倒倒角 C{0:.3f} | 自动适应："
-                            "{1}恢复成功".format(
-                                cs["leg"], fixed))
-                    else:
-                        lines.append(
-                            "重倒倒角 C{0:.3f} | 换构建法"
-                            "仍失败，请人工检查".format(
-                                cs["leg"]))
-
-        # v164 removal bisect (see 3a0 note).
-        if mode in ("SQUARE_NEW", "CIRCLE"):
-            _xl200 = mid_remove_params(
-                self.uf, work, bodies, recs, specs,
-                nbrs_by_tag, face_by_tag, lines, "3c角部后")
-            if _xl200:
-                deleted_tags = {
-                    _xl200.get(_t, _t)
-                    for _t in deleted_tags}
-                chamfer_done_tags = {
-                    _xl200.get(_t, _t)
-                    for _t in chamfer_done_tags}
-                orig_edges = [
-                    ((min(_xl200.get(_k[0], _k[0]),
-                          _xl200.get(_k[1], _k[1])),
-                      max(_xl200.get(_k[0], _k[0]),
-                          _xl200.get(_k[1], _k[1]))),
-                     _m, _v)
-                    for _k, _m, _v in orig_edges]
-
-        # ---- Phase 3f (v123, case S10): exact
-        # construction for plane ring patches the grouped
-        # chamfer closed by intersection instead of
-        # regenerating. The patch plane is recomputed from
-        # the CURRENT neighbour planes (their triple point)
-        # and the corner wedge is re-cut with a tight local
-        # block. Geometry proven offline on the real STEP
-        # data (archive 2026-11-28_S10_open): the scaled
-        # corner is a pure translation of the original
-        # (plane-offset residuals <= 2e-15, triple-point
-        # residual 1.4e-14) and an OCC-kernel test cut
-        # reproduced the facet exactly (62 -> 63 faces,
-        # only the neighbour faces trimmed). Only patches
-        # still missing after Phase 3c are attempted; every
-        # attempt is undo-marked and verified, and rolls
-        # back cleanly on any mismatch. v142, case C13:
-        # also available in CIRCLE. v143: the v142 rim
-        # guard (all rim chamfers deleted) is dropped --
-        # the v142 circle run left two north patches
-        # unregenerated whose rims include an offset-class
-        # side chamfer (never deleted in circle, so the
-        # guard could never pass), while the patches
-        # themselves were genuinely absent. Absence is
-        # what _patch_present tests, and _junction_cut
-        # verifies its own result; that is the gate.
-        if mode in ("SQUARE_NEW", "CIRCLE") \
-                and ring_patches:
-            for rec in ring_patches:
-                if rec.get("ring_plane") is None:
-                    continue
-                if not rec.get("ring_geo"):
-                    continue
-                if self._patch_present(
-                        bodies, rec, rec["ring_ctr"]):
-                    continue
-                self._junction_cut(work, bodies, rec, lines)
-
-        # ---- Phase 3g (v141, case S14): exact
-        # construction for the coaxial cone transitions
-        # deleted together with their rounds (Phase
-        # 1.44). Runs after the rounds and chamfers are
-        # restored: the cone is anchored on the restored
-        # round's axis and re-cut locally; a cone that
-        # already re-formed is verified instead.
-        if mode == "SQUARE_NEW" and cone_recs:
-            for rec in cone_recs:
-                if rec["face"].Tag not in deleted_tags:
-                    continue
-                _spec = rec["cone_patch"]
-                _ctr_n = None
-                if _spec["ctr"]:
-                    _ctr_n = [_spec["ctr"][i]
-                              + _spec["T"][i]
-                              for i in range(3)]
-                if _ctr_n is not None \
-                        and self._cone_present(
-                            bodies, rec, _ctr_n):
-                    total_ok += 1
-                    lines.append(
-                        "圆锥过渡已随圆角恢复再生"
-                        "（已核实）| 中心 {0:.2f}, "
-                        "{1:.2f}, {2:.2f}".format(
-                            _ctr_n[0], _ctr_n[1],
-                            _ctr_n[2]))
-                elif self._cone_cut(work, bodies, rec,
-                                    lines):
-                    total_ok += 1
-                else:
-                    total_fail += 1
-
-        # ---- Phase 3e (v109, case S9): verify each
-        # chamfer-ring corner patch was regenerated by
-        # the grouped ring chamfer.
-        _cone_missing = []
-        _cone_verdicted = set()
-        if ring_patches:
-            _all = []
-            for bk in bodies:
-                _b = bodies[bk]
-                if _b is None:
-                    continue
-                try:
-                    _all.extend(_b.GetFaces())
-                except Exception:
-                    pass
-            # v152: the verdict loop also covers cone
-            # patches that never entered ring_patches
-            # (patch (14.50, -44.33) has a degenerate
-            # edge; v147-v151 it received no verdict
-            # and no cut at all).
-            _patch_loop = list(ring_patches)
-            for _rr2 in recs.values():
-                if _rr2.get("ring_cone") \
-                        and _rr2 not in _patch_loop:
-                    _patch_loop.append(_rr2)
-            for rec in _patch_loop:
-                if rec.get("ring_cone"):
-                    # v147: cone patches are verified
-                    # HERE first -- most form as the
-                    # ring chamfer's corner solution
-                    # (the east pair did in every
-                    # circle run through v145). Only a
-                    # patch that is truly missing goes
-                    # to Phase 3g2's exact construction
-                    # below; v146 verdicted them in
-                    # 3g2 alone and lost the east pair
-                    # to a parameter rejection there.
-                    _cfound = False
-                    for _f in _all:
-                        _cd0 = cone_data(self.uf, _f)
-                        if _cd0 is None:
-                            continue
-                        if abs(_cd0[3]
-                               - rec["ring_cone"]["half"]) \
-                                > 0.01:
-                            continue
-                        _c = face_center(self.uf, _f)
-                        if _c is None:
-                            continue
-                        if math.sqrt(sum(
-                                (_c[i]
-                                 - rec["ring_ctr"][i]) ** 2
-                                for i in range(3))) <= 0.30:
-                            _cfound = True
-                            break
-                    _pc = rec["ring_ctr"]
-                    _pcs = ("{0:.2f}, {1:.2f}, {2:.2f}"
-                            .format(_pc[0], _pc[1],
-                                    _pc[2]))
-                    if _cfound:
-                        total_ok += 1
-                        _cone_verdicted.add(
-                            rec["face"].Tag)
-                        lines.append(
-                            "倒角圈过渡块（圆锥）已随整圈"
-                            "倒角再生（已核实）| 中心 {0}"
-                            .format(_pcs))
-                    else:
-                        _cone_missing.append(rec)
-                    continue
-                _tol = max(0.30, 1.2 * rec["ring_diag"])
-                _found = False
-                for _f in _all:
-                    _c = face_center(self.uf, _f)
-                    if _c is None:
-                        continue
-                    _dd = math.sqrt(sum(
-                        (_c[i] - rec["ring_ctr"][i]) ** 2
-                        for i in range(3)))
-                    if _dd > _tol:
-                        continue
-                    _pl = plane_of(self.uf, _f)
-                    if rec["ring_plane"] is not None:
-                        if _pl is None:
-                            continue
-                        _dn = abs(sum(
-                            _pl[1][i]
-                            * rec["ring_plane"][1][i]
-                            for i in range(3)))
-                        if _dn < 0.98:
-                            continue
-                    elif _pl is not None:
-                        continue
-                    _found = True
-                    break
-                _pc = rec["ring_ctr"]
-                _pcs = ("{0:.2f}, {1:.2f}, {2:.2f}".format(
-                    _pc[0], _pc[1], _pc[2]))
-                if _found:
-                    total_ok += 1
-                    lines.append(
-                        "倒角圈过渡块已随整圈倒角再生"
-                        "（已核实）| 中心 {0}".format(_pcs))
-                else:
-                    total_fail += 1
-                    lines.append(
-                        "倒角圈过渡块未再生（中心 {0}），"
-                        "失败（整圈采收边 {1} 条）".format(
-                            _pcs, rec.get("_harv", 0)))
-
-        # v164 removal bisect (see 3a0 note).
-        if mode in ("SQUARE_NEW", "CIRCLE"):
-            _xl200 = mid_remove_params(
-                self.uf, work, bodies, recs, specs,
-                nbrs_by_tag, face_by_tag, lines, "3e核对后")
-            if _xl200:
-                deleted_tags = {
-                    _xl200.get(_t, _t)
-                    for _t in deleted_tags}
-                chamfer_done_tags = {
-                    _xl200.get(_t, _t)
-                    for _t in chamfer_done_tags}
-                orig_edges = [
-                    ((min(_xl200.get(_k[0], _k[0]),
-                          _xl200.get(_k[1], _k[1])),
-                      max(_xl200.get(_k[0], _k[0]),
-                          _xl200.get(_k[1], _k[1]))),
-                     _m, _v)
-                    for _k, _m, _v in orig_edges]
-
-        # ---- v170 sphere backstop: in the square-
-        # skeleton design the ball corner is the
-        # blends' job (chain blend + cascade +
-        # deferred verdict in Phase 3a). Only a corner
-        # still open here -- every neighbour final --
-        # gets the exact construction, once.
-        if mode == "CIRCLE":
-            _specs_by_tag = {}
-            for _sp2 in specs:
-                _specs_by_tag[_sp2["tag"]] = _sp2
-            for _sp2 in specs:
-                if not _sp2.get("ball"):
-                    continue
-                if not _sp2.get("sph_ctr"):
-                    continue
-                if _sp2["tag"] not in deleted_tags:
-                    continue
-                if self._sphere_present(
-                        bodies, _sp2["sph_ctr"],
-                        _sp2["radius"]):
-                    continue
-                # v199 (NEW-04 circle regression):
-                # the gate itself takes the
-                # manual-standard patch fit. The
-                # NEW-04 west corner DID form a
-                # blend termination patch (result
-                # STEP fit: R 0.0869 vs nominal
-                # 0.100, residual 0.0025, centre
-                # 0.024 off the ideal), but the
-                # spec reached the gate through
-                # the chain restore -- neither
-                # verdict block (deferred / stub)
-                # ever judged it, so the gate's
-                # strict-only test sent it to the
-                # backstop, whose tool missed.
-                # B05's lesson (C27): a formed
-                # corner patch is the circle
-                # standard; judge it where the
-                # spec actually arrives.
-                _gate_fit = False
-                for _bk in bodies:
-                    _bb = bodies[_bk]
-                    if _bb is None:
-                        continue
-                    try:
-                        _gfs = list(_bb.GetFaces())
-                    except Exception:
-                        continue
-                    for _f in _gfs:
-                        _fc = face_center(self.uf, _f)
-                        if _fc is None:
-                            continue
-                        if math.sqrt(sum(
-                                (_fc[i]
-                                 - _sp2["sph_ctr"][i])
-                                ** 2
-                                for i in range(3))) \
-                                > max(0.15, 1.5
-                                      * _sp2["radius"]):
-                            continue
-                        _fit = _bspline_face_fit(
-                            self.uf, _f)
-                        if _fit[0] != "sphere":
-                            continue
-                        if abs(_fit[1]
-                               - _sp2["radius"]) \
-                                > max(0.008, 0.20
-                                      * _sp2["radius"]):
-                            continue
-                        _dc = math.sqrt(sum(
-                            (_fit[2][i]
-                             - _sp2["sph_ctr"][i])
-                            ** 2
-                            for i in range(3)))
-                        if _dc > 0.10:
-                            continue
-                        _gate_fit = True
-                        lines.append(
-                            "角部球面：已由倒圆终止"
-                            "贴片成形并验收（近球面"
-                            "拟合 R {0:.3f}，拟合中心"
-                            "距原球心 {1:.3f}），不走"
-                            "精确构造兜底| 中心 "
-                            "{2:.2f}, {3:.2f}, "
-                            "{4:.2f}".format(
-                                _fit[1], _dc,
-                                _sp2["sph_ctr"][0],
-                                _sp2["sph_ctr"][1],
-                                _sp2["sph_ctr"][2]))
-                        break
-                    if _gate_fit:
-                        break
-                if _gate_fit:
-                    continue
-                if _sp2.get("_corner_formed"):
-                    # v198 (case C26): the deferred
-                    # verdict accepted a blend
-                    # termination patch (the user's
-                    # manual standard); the exact
-                    # backstop must not carve it.
-                    lines.append(
-                        "角部球面：已由倒圆终止贴片"
-                        "成形并验收，不走精确构造"
-                        "兜底| 中心 {0:.2f}, {1:.2f},"
-                        " {2:.2f}".format(
-                            _sp2["sph_ctr"][0],
-                            _sp2["sph_ctr"][1],
-                            _sp2["sph_ctr"][2]))
-                    continue
-                # v183 (case C22): when the tangent
-                # grouped restore completed the whole
-                # claim pool, the corner terminations
-                # ARE the tangent feature's own -- the
-                # same output as the user's recorded
-                # manual operation. The exact-construction
-                # backstop must NOT then carve the body:
-                # the v182 field run's two "successful"
-                # cuts took the body 61 -> 79 faces
-                # (+12 sector planes), left fin remnants
-                # at the slot ends (user photo) and ate
-                # most of the run time (58 booleans).
-                # Accept the tangent termination, log it,
-                # and leave the counts untouched.
-                try:
-                    _tan_done = bool(_tan_full)
-                except Exception:
-                    _tan_done = False
-                if _tan_done:
-                    _sp2["tan_terminated"] = True
-                    lines.append(
-                        "角部球面：相切成组已整体恢复，"
-                        "角部按相切终止形态验收（不走"
-                        "精确构造兜底）| 中心 {0:.2f}, "
-                        "{1:.2f}, {2:.2f}".format(
-                            _sp2["sph_ctr"][0],
-                            _sp2["sph_ctr"][1],
-                            _sp2["sph_ctr"][2]))
-                    continue
-                lines.append(
-                    "角部球面未由倒圆成形，启用精确构造"
-                    "兜底")
-                if self._sphere_cut(
-                        work, bodies, _sp2, nbrs_by_tag,
-                        _specs_by_tag, recs, lines):
-                    _sp2["sphere_cut"] = True
-                    total_ok += 1
-                    if _sp2.get("_ball_failed"):
-                        total_fail -= 1
-                        _sp2["_ball_failed"] = False
-                    lines.append(
-                        "角部球面已由精确构造兜底再生")
-                else:
-                    # v196 (case C26): a failed
-                    # backstop is a genuine failure
-                    # (error-fidelity rule) -- the
-                    # NEW-FX teeth runs swallowed two
-                    # failed cuts per tooth and still
-                    # reported success. The verdict
-                    # normally counted the spec
-                    # already; count it here when it
-                    # reached the gate uncounted.
-                    if not _sp2.get("_ball_failed"):
-                        total_fail += 1
-                        _sp2["_ball_failed"] = True
-                    lines.append(
-                        "角部球面精确构造兜底失败，角部"
-                        "未成形（计失败）| 中心 {0:.2f}, "
-                        "{1:.2f}, {2:.2f}".format(
-                            _sp2["sph_ctr"][0],
-                            _sp2["sph_ctr"][1],
-                            _sp2["sph_ctr"][2]))
-
-        # ---- Phase 3g2 (v144, case C13; v147 order):
-        # exact construction for the cone ring patches
-        # Phase 3e just verified as MISSING. Runs after
-        # 3e (and after 3f, so their plane neighbours
-        # exist); the verdict is counted exactly once,
-        # here.
-        # v148: also sweep any spec'd cone patch that
-        # never reached the 3e loop (the v147 circle
-        # run gave patch (14.50, -44.33) no verdict at
-        # all -- neither formed nor failed).
-        _g2_list = list(_cone_missing)
-        for _rk in list(recs.keys()):
-            _rr = recs[_rk]
-            if not _rr.get("ring_cone"):
-                continue
-            if _rr["face"].Tag in _cone_verdicted:
-                continue
-            if _rr in _g2_list:
-                continue
-            # v152: no deleted_tags gate for cone
-            # patches -- they are absorbed by the ring
-            # chamfers' heal, and only the group-delete
-            # rung ever adds their tags; a patch outside
-            # that rung was silently skipped in v151.
-            # Presence is verdicted in 3e / by the cut's
-            # own post-check, not by the tag set.
-            _g2_list.append(_rr)
-        for rec in _g2_list:
-            _spec = rec.get("ring_cone")
-            if not _spec:
-                continue
-            _pcs = "{0:.2f}, {1:.2f}, {2:.2f}".format(
-                rec["ring_ctr"][0], rec["ring_ctr"][1],
-                rec["ring_ctr"][2])
-            if self._cone_cut(
-                    work, bodies, {"cone_patch": _spec},
-                    lines):
-                total_ok += 1
-            else:
-                total_fail += 1
-                lines.append(
-                    "倒角圈过渡块（圆锥）未再生（中心 "
-                    "{0}），失败".format(_pcs))
-
-        # Rounds that could not be deleted kept their radius only
-        # if the offsets around them behaved; verify by radius.
-        if kept_rounds:
-            fresh = {}
-            for bk in bodies:
-                fbody = bodies[bk]
-                if fbody is None:
-                    continue
-                try:
-                    for bf in fbody.GetFaces():
-                        fresh[bf.Tag] = bf
-                except Exception:
-                    pass
-            for rec in kept_rounds:
-                now = fresh.get(rec["face"].Tag)
-                r1 = None
-                if now is not None:
-                    try:
-                        _t, r1, _a = face_kind_radius(self.uf, now)
-                    except Exception:
-                        r1 = None
-                if r1 is not None and abs(r1 - rec["radius"]) < 0.001:
-                    lines.append("圆角 R{0:.3f}（未删除）-> "
-                                 "R{1:.3f} | 半径保持".format(
-                                     rec["radius"], r1))
-                else:
-                    total_fail += 1
-                    lines.append("圆角 R{0:.3f}（未删除）-> "
-                                 "R{1} | 半径变了，请人工检查".format(
-                                     rec["radius"],
-                                     "{0:.3f}".format(r1)
-                                     if r1 is not None else "?"))
-
-        # ---- Verification: measure the achieved shrink on
-        # the offset faces and report the actual spark gap, so
-        # the operator can check the result without measuring
-        # by hand (user request, 2026-11-18).
-        check_head = ""
-        try:
-            cands = []  # (normal, point, box) of planar faces now
-            for bk in bodies:
-                fbody = bodies[bk]
-                if fbody is None:
-                    continue
-                try:
-                    bfaces = fbody.GetFaces()
-                except Exception:
-                    continue
-                for bf in bfaces:
-                    try:
-                        data = self.uf.Modeling.AskFaceData(
-                            bf.Tag)
-                        if int(data[0]) != FT_PLANE:
-                            continue
-                        bn = face_normal(self.uf, bf)
-                        cands.append(
-                            (bn, [float(v) for v in data[1]],
-                             face_box(self.uf, bf)))
-                    except Exception:
-                        continue
-            results = {}  # (d_exp, measured or None) -> count
-            afte

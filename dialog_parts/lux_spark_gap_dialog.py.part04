@@ -1,4 +1,1185 @@
-midpoint(_e)
+                except Exception:
+                    pass
+                lines.append(
+                    "圆锥过渡已由精确构造再生（同轴"
+                    "圆锥按恢复圆角轴线定位、局部"
+                    "切除）| 中心 {0:.2f}, {1:.2f}, "
+                    "{2:.2f}".format(
+                        _ctr_new[0], _ctr_new[1],
+                        _ctr_new[2]))
+                return True
+            try:
+                sess.UndoToMark(mark, "LUX cone cut")
+            except Exception:
+                pass
+            try:
+                sess.DeleteUndoMark(mark, "LUX cone cut")
+            except Exception:
+                pass
+            lines.append(
+                "圆锥精确构造失败（{0}），已回滚".format(
+                    why))
+        return False
+
+    def _sphere_present(self, bodies, ctr, radius):
+        """Existence test for the exact-constructed ball
+        corner: a sphere face whose centre is within
+        0.06 of ctr and whose radius matches."""
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                _faces = _b.GetFaces()
+            except Exception:
+                continue
+            for _f in _faces:
+                _sd = sphere_data(self.uf, _f)
+                if _sd is None:
+                    continue
+                if abs(_sd[1] - radius) > 0.01:
+                    continue
+                if math.sqrt(sum(
+                        (_sd[0][i] - ctr[i]) ** 2
+                        for i in range(3))) <= 0.06:
+                    return True
+        return False
+
+    def _sphere_cut(self, work, bodies, sp, nbrs_by_tag,
+                    specs_by_tag, recs, lines):
+        """v148, case C13: regenerate a SPHERE corner
+        patch by exact construction. The blend path
+        failed this corner in six consecutive circle
+        runs (v142-v147): the grouped blend either
+        could not terminate at the corner vertex or
+        closed the corner with a bspline/torus
+        substitute. The sphere is convex (verified
+        offline: its centre lies inside the material),
+        so the construction mirrors _cone_cut: solve
+        the new centre from the three tangent planes
+        (recorded at classification time since v152;
+        their CURRENT equations come from the live
+        faces), then subtract the pocket tool from the
+        healed solid. v153 tool: the centre block is
+        sectored FIRST by the three material half-
+        spaces (shifted 0.02 to the air side) and by
+        three octant half-spaces through the new
+        centre (vertex side only), the ball is
+        subtracted LAST (no enclosed void), and the
+        neighbouring rounds' solids are excluded so
+        the cut stops at their surfaces. Self-guarding:
+        fewer than three
+        independent tangent planes, a missing current
+        plane, or a failed post-check all roll back
+        and leave the blend path to try."""
+        _R = sp["radius"]
+        _O = sp.get("sph_ctr")
+        if _O is None:
+            return False
+        # v149: the tangent planes are NOT reliably
+        # the neighbour rounds' ranked pairs (v148
+        # field run: only 1 of the sphere's three
+        # tangent planes appeared among them -- the
+        # vertical round it also touches is an
+        # offset-class face in circle mode, not a spec
+        # at all). v150: scan EVERY plane rec instead
+        # of a neighbourhood expansion (nbrs_by_tag
+        # only covers round recs, so the two-ring
+        # expansion still missed planes in the v149
+        # field run). A plane qualifies when its
+        # infinite plane sits exactly R from the true
+        # centre AND the perpendicular foot from the
+        # centre lands on the face (inside its
+        # bounding box) near the patch. For NEW-04's
+        # corner this yields exactly the bottom, the
+        # east wall and the north wall (verified from
+        # the STEP entities: centre (12.380, -44.409,
+        # -0.852), centre lying on both neighbour
+        # cylinders' axes).
+        lines.append(
+            "球面精确构造：球心 ({0:.3f}, {1:.3f}, "
+            "{2:.3f}) R {3:.3f}".format(
+                _O[0], _O[1], _O[2], _R))
+        def _scan(_strict):
+            _found = {}
+            for _ptag, _rec in recs.items():
+                if _ptag == sp["tag"]:
+                    continue
+                _pl = plane_of(self.uf, _rec["face"])
+                if _pl is None:
+                    continue
+                _s = v_dot([_O[i] - _pl[0][i]
+                            for i in range(3)], _pl[1])
+                if abs(abs(_s) - _R) > 0.02:
+                    continue
+                if _strict:
+                    _foot = [_O[i] - _s * _pl[1][i]
+                             for i in range(3)]
+                    _fb = face_box(self.uf,
+                                    _rec["face"])
+                    if _fb is None:
+                        continue
+                    if not all(
+                            _fb[i] - 0.06 <= _foot[i]
+                            <= _fb[i + 3] + 0.06
+                            for i in range(3)):
+                        continue
+                    if math.sqrt(sum(
+                            (_foot[i]
+                             - sp["center"][i]) ** 2
+                            for i in range(3))) \
+                            > max(0.13, 1.3 * _R):
+                        continue
+                # Dedupe parallel copies of one plane
+                # (split faces share an equation).
+                _dup = False
+                for _ex in _found.values():
+                    if abs(v_dot(_ex[1], _pl[1])) \
+                            > 0.999 \
+                            and abs(_ex[2] - _s) < 0.01:
+                        _dup = True
+                        break
+                if _dup:
+                    continue
+                _found[_ptag] = (
+                    _pl[0], _pl[1], _s,
+                    face_center(self.uf, _rec["face"]))
+            return _found
+
+        _planes = _scan(True)
+        if len(_planes) < 3:
+            # v151: the strict foot tests rejected the
+            # east/north walls in the v150 field run
+            # (only the bottom passed) for a reason the
+            # offline data cannot reproduce. Retry with
+            # the distance test alone; the determinant
+            # triple choice, the |centre shift| sanity
+            # and the post-cut presence check still
+            # guard the construction.
+            _relaxed = _scan(False)
+            lines.append(
+                "球面精确构造：严格足迹 {0} 个、放宽后 "
+                "{1} 个".format(len(_planes),
+                                len(_relaxed)))
+            if len(_relaxed) > len(_planes):
+                _planes = _relaxed
+        if sp.get("sph_planes") and \
+                len(sp["sph_planes"]) > len(_planes):
+            # v152: prefer the tangent planes recorded
+            # at classification time (original faces
+            # alive); the Phase 3 scan above cannot see
+            # faces the offset replaced.
+            _planes = {}
+            for _pi, _pv in enumerate(
+                    sp["sph_planes"]):
+                _planes[_pi] = tuple(_pv)
+            lines.append(
+                "球面精确构造：改用归类时记录的相切面 "
+                "{0} 个".format(len(_planes)))
+        for _pv in _planes.values():
+            lines.append(
+                "球面精确构造：相切面 法向 "
+                "({0:.2f}, {1:.2f}, {2:.2f}) s "
+                "{3:.3f}".format(
+                    _pv[1][0], _pv[1][1], _pv[1][2],
+                    _pv[2]))
+        if len(_planes) < 3:
+            lines.append(
+                "球面精确构造：相切平面不足（{0} 个），"
+                "跳过".format(len(_planes)))
+            return False
+        _keys = sorted(_planes)
+        _best = None
+        _bd = 0.2
+        for _i in range(len(_keys)):
+            for _j in range(_i + 1, len(_keys)):
+                for _k in range(_j + 1, len(_keys)):
+                    _n1 = _planes[_keys[_i]][1]
+                    _n2 = _planes[_keys[_j]][1]
+                    _n3 = _planes[_keys[_k]][1]
+                    _d = abs(v_dot(_n1, cross(_n2, _n3)))
+                    if _d > _bd:
+                        _bd = _d
+                        _best = (_keys[_i], _keys[_j],
+                                 _keys[_k])
+        if _best is None:
+            lines.append(
+                "球面精确构造：相切平面不独立，跳过")
+            return False
+        # Current equations of the three planes (the
+        # pair faces survive the offsets; find each by
+        # normal + original centre proximity).
+        _allf = []
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                _allf.extend(_b.GetFaces())
+            except Exception:
+                pass
+        _cur = []
+        for _key in _best:
+            _pt0, _n0, _s, _ctr0 = _planes[_key]
+            _hit = None
+            # v160: SIGNED normal + NEAREST centre. The
+            # v159 field run matched the east wall's
+            # equation to an opposite-facing plane (abs
+            # dot passed, first-in-iteration won), the
+            # re-solved centre came out 0.151 off in x
+            # and the 0.15 sanity gate refused the cut.
+            _hitd = None
+            for _f in _allf:
+                _pl = plane_of(self.uf, _f)
+                if _pl is None:
+                    continue
+                if v_dot(_pl[1], _n0) < 0.999:
+                    continue
+                _c = face_center(self.uf, _f)
+                if _c is None or _ctr0 is None:
+                    continue
+                _dd = math.sqrt(sum(
+                    (_c[i] - _ctr0[i]) ** 2
+                    for i in range(3)))
+                if _dd > 1.2:
+                    continue
+                if _hitd is None or _dd < _hitd:
+                    _hitd = _dd
+                    _hit = _pl
+            if _hit is None:
+                lines.append(
+                    "球面精确构造：找不到当前相切面，"
+                    "跳过")
+                return False
+            _cur.append((_hit[0], _hit[1], _s))
+        # Solve n_i . x = n_i . p_i' + s_i.
+        _n1, _n2, _n3 = (_cur[0][1], _cur[1][1],
+                         _cur[2][1])
+        _r1 = v_dot(_n1, _cur[0][0]) + _cur[0][2]
+        _r2 = v_dot(_n2, _cur[1][0]) + _cur[1][2]
+        _r3 = v_dot(_n3, _cur[2][0]) + _cur[2][2]
+        _det = v_dot(_n1, cross(_n2, _n3))
+        if abs(_det) < 0.2:
+            lines.append(
+                "球面精确构造：平面方程奇异，跳过")
+            return False
+        _c23 = cross(_n2, _n3)
+        _c31 = cross(_n3, _n1)
+        _c12 = cross(_n1, _n2)
+        _On = [(_r1 * _c23[i] + _r2 * _c31[i]
+                + _r3 * _c12[i]) / _det
+               for i in range(3)]
+        # v150 sanity: the re-solved centre can only
+        # have moved by the planes' own offsets (each
+        # at most |gap| * sqrt(2) here); a wild solve
+        # means a wrong plane triple -- refuse it and
+        # leave the blend path as the fallback.
+        if math.sqrt(sum((_On[i] - _O[i]) ** 2
+                         for i in range(3))) > 0.15:
+            lines.append(
+                "球面精确构造：重解球心偏移过大"
+                "（{0:.3f}, {1:.3f}, {2:.3f}），"
+                "跳过".format(_On[0], _On[1], _On[2]))
+            return False
+        lines.append(
+            "球面精确构造：新球心 ({0:.3f}, {1:.3f}, "
+            "{2:.3f})".format(_On[0], _On[1], _On[2]))
+        # Target body: the one whose box contains the
+        # new centre; else the nearest by box centre.
+        tgt = None
+        _nd = None
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            _bb = body_box(self.uf, _b)
+            if _bb is None:
+                continue
+            if (_bb[0] - 0.05 <= _On[0] <= _bb[3] + 0.05
+                    and _bb[1] - 0.05 <= _On[1]
+                    <= _bb[4] + 0.05
+                    and _bb[2] - 0.05 <= _On[2]
+                    <= _bb[5] + 0.05):
+                tgt = _b
+                break
+            _bc = [(_bb[i] + _bb[3 + i]) / 2.0
+                   for i in range(3)]
+            _dd = math.sqrt(sum(
+                (_bc[i] - _On[i]) ** 2 for i in range(3)))
+            if _nd is None or _dd < _nd:
+                _nd = _dd
+                tgt = _b
+        if tgt is None:
+            return False
+        sess = NXOpen.Session.GetSession()
+        mark = sess.SetUndoMark(
+            NXOpen.Session.MarkVisibility.Invisible,
+            "LUX sphere cut")
+        ok = False
+        why = ""
+        try:
+            _a = _R + 0.45
+            _w = list(_n1)
+            _lw = math.sqrt(sum(_x * _x for _x in _w))
+            _w = [_x / _lw for _x in _w]
+            _ax = min(range(3),
+                      key=lambda i: abs(_w[i]))
+            _av = [0.0, 0.0, 0.0]
+            _av[_ax] = 1.0
+            _aw = v_dot(_av, _w)
+            _u = [_av[i] - _w[i] * _aw for i in range(3)]
+            _lu = math.sqrt(sum(_x * _x for _x in _u))
+            _u = [_x / _lu for _x in _u]
+            _v = cross(_w, _u)
+            _org = [_On[i] - _a * _u[i] - _a * _v[i]
+                    - _a * _w[i] for i in range(3)]
+            block, _berr = _make_block_body(
+                work, _org, _u, _v, 2.0 * _a, 2.0 * _a,
+                2.0 * _a, trace=lines)
+            if block is None:
+                why = _berr or "角部块创建失败"
+            else:
+                _bb = body_box(self.uf, block)
+                if _bb is None or not (
+                        _bb[0] <= _On[0] - _R
+                        and _bb[1] <= _On[1] - _R
+                        and _bb[2] <= _On[2] - _R
+                        and _bb[3] >= _On[0] + _R
+                        and _bb[4] >= _On[1] + _R
+                        and _bb[5] >= _On[2] + _R):
+                    why = "角部块未包住球体"
+            ball = None
+            if not why:
+                ball, _berr = _make_sphere_body(
+                    work, _On, _R, trace=lines)
+                if ball is None:
+                    why = _berr or "球体创建失败"
+                else:
+                    _vok = False
+                    for _f in ball.GetFaces():
+                        _sd = sphere_data(self.uf, _f)
+                        if _sd is None:
+                            continue
+                        if abs(_sd[1] - _R) > 0.005:
+                            continue
+                        if math.sqrt(sum(
+                                (_sd[0][i] - _On[i]) ** 2
+                                for i in range(3))) > 0.01:
+                            continue
+                        _vok = True
+                        break
+                    if not _vok:
+                        why = "球体验证未通过"
+            tool = None
+            if not why:
+                # v153: sector the SOLID block first and
+                # subtract the ball LAST. v152's order
+                # (block - ball, then intersects) failed
+                # with "tool and target do not fully
+                # intersect": the ball sat enclosed in
+                # the block and the void tool broke the
+                # boolean. Two more bounds make the tool
+                # exactly the corner pocket: (a) each
+                # material half-space block is shifted
+                # 0.02 to the AIR side of its plane, so
+                # the ball cavity never touches the tool
+                # boundary and no tool face coincides
+                # with a target face (the shifted shell
+                # is air; the cut on the target is
+                # unchanged); (b) three OCTANT half-
+                # spaces through the new centre, parallel
+                # to the tangent planes, keep only the
+                # vertex octant -- without them the tool
+                # would scoop good material west/south/
+                # above the ball (the pocket is only the
+                # vertex-side piece; the neighbouring
+                # rounds' own pockets are removed by
+                # their blends afterwards). The ball,
+                # centred on the octant planes, crosses
+                # the sectored chunk's boundary, so the
+                # ball subtract is a clean transversal
+                # boolean with no enclosed void.
+                def _sector(_tool, _pt0, _W, _shift, _H):
+                    _ax = min(range(3),
+                              key=lambda i: abs(_W[i]))
+                    _av = [0.0, 0.0, 0.0]
+                    _av[_ax] = 1.0
+                    _aw = v_dot(_av, _W)
+                    _U = [_av[i] - _W[i] * _aw
+                          for i in range(3)]
+                    _lu = math.sqrt(sum(
+                        _x * _x for _x in _U))
+                    _U = [_x / _lu for _x in _U]
+                    _V = cross(_W, _U)
+                    _te = _a + 0.6
+                    _org2 = [_pt0[i] - _W[i] * _shift
+                             - _U[i] * _te - _V[i] * _te
+                             for i in range(3)]
+                    _blk, _berr = _make_block_body(
+                        work, _org2, _U, _V, 2.0 * _te,
+                        2.0 * _te, _H, trace=lines)
+                    if _blk is None:
+                        return None, (_berr
+                                      or "半空间块创建失败")
+                    _nt = intersect_body(work, _tool, _blk)
+                    if _nt is None:
+                        return None, "半空间求交失败"
+                    return _nt, ""
+
+                tool = block
+                _D = _R + 2.0 * _a + 0.3
+                for (_pt, _pn, _s) in _cur:
+                    _W = [(_pn[i] if _s >= 0 else -_pn[i])
+                          for i in range(3)]
+                    tool, _w2 = _sector(
+                        tool, _pt, _W, 0.02, _D + 0.02)
+                    if tool is None:
+                        why = _w2
+                        break
+                if not why:
+                    lines.append(
+                        "球面精确构造：邻面扇区完成")
+                    for (_pt, _pn, _s) in _cur:
+                        _Wo = [(-_pn[i] if _s >= 0
+                                else _pn[i])
+                               for i in range(3)]
+                        tool, _w2 = _sector(
+                            tool, _On, _Wo, 0.0, _D)
+                        if tool is None:
+                            why = _w2
+                            break
+                if not why:
+                    lines.append(
+                        "球面精确构造：八分体扇区完成")
+                    tool = subtract_body(work, tool, ball)
+                    _tb2 = body_box(self.uf, tool)
+                    if _tb2:
+                        lines.append(
+                            "球面精确构造：工具范围 "
+                            "({0:.2f}, {1:.2f}, {2:.2f})-"
+                            "({3:.2f}, {4:.2f}, {5:.2f})"
+                            .format(*_tb2))
+                    # v153: exclude the neighbouring
+                    # rounds' solids from the tool, so
+                    # the cut stops at their surfaces
+                    # instead of scooping the material
+                    # behind them (after the offset the
+                    # sphere and the rounds CROSS; the
+                    # pocket is bounded by their surfaces,
+                    # not by the ball alone). Two sources:
+                    # (1) live cylinders hugging the new
+                    # centre (the offset-class vertical
+                    # round) -- rod from the LIVE axis and
+                    # radius; (2) restore-spec neighbours
+                    # -- rod at the re-solved axis (the
+                    # round is tangent to two of the three
+                    # planes; its axis sits at its own R
+                    # from both, along their bisector from
+                    # the new centre) with the ORIGINAL
+                    # radius.
+                    _rods = []
+                    for _f in _allf:
+                        try:
+                            _dt = self.uf.Modeling \
+                                .AskFaceData(_f.Tag)
+                        except Exception:
+                            continue
+                        if int(_dt[0]) != FT_CYLINDER:
+                            continue
+                        _ap2 = [float(_dt[1][i])
+                                for i in range(3)]
+                        _ad2 = [float(_dt[2][i])
+                                for i in range(3)]
+                        _rr2 = float(_dt[4])
+                        _ll = math.sqrt(sum(
+                            _x * _x for _x in _ad2))
+                        if _ll < 1e-9 or _rr2 > _R + 0.02:
+                            continue
+                        _ad2 = [_x / _ll for _x in _ad2]
+                        if _pt_line_dist(_On, _ap2, _ad2) \
+                                > _rr2 + 0.03:
+                            continue
+                        _rods.append((_ap2, _ad2, _rr2,
+                                      None))
+                    # v156: candidates are ALL pair
+                    # specs, gated geometrically. The
+                    # v153-v155 scans keyed on neighbour
+                    # tags -- ranked neighbours exclude
+                    # rounds by design, and the ball's
+                    # nbr_tags recording could be
+                    # poisoned by its degenerate pole
+                    # edge -- and built only the live
+                    # rod on three consecutive runs.
+                    # A spec earns a rod when (a) its
+                    # recorded pair normals match two
+                    # of the sphere's current tangent
+                    # planes (SIGNED match: a west
+                    # wall must not pass as the east
+                    # plane), (b) its recorded axis
+                    # agrees with those planes'
+                    # intersection line, (c) the axis
+                    # line passes within R + r of the
+                    # new centre (a tangent round's
+                    # axis does -- exactly through it
+                    # when r == R), and (d) the rod's
+                    # span covers the sphere's own
+                    # station along the axis.
+                    for _nt2, _nsp in (
+                            (specs_by_tag or {}).items()):
+                        if _nsp.get("ball"):
+                            continue
+                        _rr2 = _nsp.get("radius")
+                        _nc = _nsp.get("center")
+                        if _rr2 is None or _nc is None \
+                                or float(_rr2) > _R + 0.02:
+                            continue
+                        # v157: traced, layered matching.
+                        # The v156 geometric scan built
+                        # ZERO spec rods in the field
+                        # although its offline replica
+                        # passed -- one of its silent
+                        # gates rejected every candidate
+                        # and nothing in the log said
+                        # which. Every near candidate now
+                        # leaves a verdict line, and the
+                        # plane-pair match falls back
+                        # pair-normals -> recorded axis
+                        # -> centre direction.
+                        _near = math.sqrt(sum(
+                            (_nc[i] - _O[i]) ** 2
+                            for i in range(3))) < 1.2
+                        _pcs = ("{0:.2f}, {1:.2f}, "
+                                "{2:.2f}").format(
+                                    _nc[0], _nc[1],
+                                    _nc[2])
+                        _mi = None
+                        _how = ""
+                        _pn = _nsp.get("pair_normals")
+                        if _pn and len(_pn) >= 2 \
+                                and _pn[0] is not None \
+                                and _pn[1] is not None:
+                            _tmp = []
+                            for _n0 in _pn:
+                                _bj = None
+                                _bd = 0.9
+                                for _j3 in range(3):
+                                    _d3 = v_dot(
+                                        _n0,
+                                        _cur[_j3][1])
+                                    if _d3 > _bd:
+                                        _bd = _d3
+                                        _bj = _j3
+                                _tmp.append(_bj)
+                            if _tmp[0] is not None \
+                                    and _tmp[1] is not None \
+                                    and _tmp[0] != _tmp[1]:
+                                _mi = _tmp
+                                _how = "配对法向"
+                        _ad2 = _nsp.get("axis_dir")
+                        if _mi is None \
+                                and _ad2 is not None:
+                            _bb2 = 0.9
+                            for _i3 in range(3):
+                                for _j3 in range(
+                                        _i3 + 1, 3):
+                                    _c3 = cross(
+                                        _cur[_i3][1],
+                                        _cur[_j3][1])
+                                    _l3 = math.sqrt(sum(
+                                        _x * _x
+                                        for _x in _c3))
+                                    if _l3 < 0.5:
+                                        continue
+                                    _c3 = [_x / _l3
+                                           for _x in _c3]
+                                    _a3 = abs(v_dot(
+                                        _ad2, _c3))
+                                    if _a3 > _bb2:
+                                        _bb2 = _a3
+                                        _mi = (_i3, _j3)
+                            if _mi is not None:
+                                _how = "轴向"
+                        if _mi is None:
+                            _dv = [_nc[i] - _O[i]
+                                   for i in range(3)]
+                            _ld = math.sqrt(sum(
+                                _x * _x for _x in _dv))
+                            if _ld > 0.05:
+                                _dv = [_x / _ld
+                                       for _x in _dv]
+                                _bb2 = 0.7
+                                for _i3 in range(3):
+                                    for _j3 in range(
+                                            _i3 + 1, 3):
+                                        _c3 = cross(
+                                            _cur[_i3][1],
+                                            _cur[_j3][1])
+                                        _l3 = math.sqrt(
+                                            sum(_x * _x
+                                                for _x
+                                                in _c3))
+                                        if _l3 < 0.5:
+                                            continue
+                                        _c3 = [
+                                            _x / _l3
+                                            for _x in _c3]
+                                        _a3 = abs(v_dot(
+                                            _c3, _dv))
+                                        if _a3 > _bb2:
+                                            _bb2 = _a3
+                                            _mi = (_i3,
+                                                   _j3)
+                            if _mi is not None:
+                                _how = "中心方向"
+                        if _mi is None:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（无匹配平面）| "
+                                    "中心 {0} R{1:.3f}"
+                                    .format(
+                                        _pcs,
+                                        float(_rr2)))
+                            continue
+                        _i2, _j2 = _mi
+                        _cr2 = cross(_cur[_i2][1],
+                                     _cur[_j2][1])
+                        _lc = math.sqrt(sum(
+                            _x * _x for _x in _cr2))
+                        if _lc < 0.5:
+                            continue
+                        _cr2 = [_x / _lc for _x in _cr2]
+                        if _ad2 is None:
+                            _ad2 = _cr2
+                        elif abs(v_dot(_ad2, _cr2)) < 0.9:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（轴向与平面交线不"
+                                    "一致）| 中心 {0}"
+                                    .format(_pcs))
+                            continue
+                        _m1 = [(1.0 if _cur[_i2][2] >= 0
+                                else -1.0)
+                               * _cur[_i2][1][i]
+                               for i in range(3)]
+                        _m2 = [(1.0 if _cur[_j2][2] >= 0
+                                else -1.0)
+                               * _cur[_j2][1][i]
+                               for i in range(3)]
+                        _A = [_On[i] + (float(_rr2) - _R)
+                              * (_m1[i] + _m2[i])
+                              for i in range(3)]
+                        _rel = [_On[i] - _A[i]
+                                for i in range(3)]
+                        _axp = v_dot(_rel, _ad2)
+                        _perp = math.sqrt(max(
+                            0.0, sum(_x * _x
+                                     for _x in _rel)
+                            - _axp * _axp))
+                        if _perp > _R + float(_rr2) + 0.05:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（轴线垂距 {0:.3f}）"
+                                    "| 中心 {1}".format(
+                                        _perp, _pcs))
+                            continue
+                        # Bound the rod's span to the
+                        # round's own extent (its centre
+                        # to the sphere, + 0.06): an
+                        # over-long rod would protect
+                        # pocket material beyond the
+                        # round's face.
+                        _sa = v_dot(_A, _ad2)
+                        _sc = v_dot(_nc, _ad2)
+                        if abs(_sc - _sa) > 1.0:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（站位距 {0:.3f}）"
+                                    "| 中心 {1}".format(
+                                        abs(_sc - _sa),
+                                        _pcs))
+                            continue
+                        _lo = min(_sa, _sc) - 0.06
+                        _hi = max(_sa, _sc) + 0.06
+                        _so = v_dot(_On, _ad2)
+                        if _so < _lo - 0.02 \
+                                or _so > _hi + 0.02:
+                            if _near:
+                                lines.append(
+                                    "球面精确构造：柱界候选"
+                                    "被拒（跨度不覆盖球心）"
+                                    "| 中心 {0}".format(
+                                        _pcs))
+                            continue
+                        _rb = [_A[i] + _ad2[i]
+                               * (_lo - _sa)
+                               for i in range(3)]
+                        _rods.append((_rb, _ad2,
+                                      float(_rr2),
+                                      _hi - _lo))
+                        if _near:
+                            lines.append(
+                                "球面精确构造：柱界候选已"
+                                "建柱（{0}）| 中心 {1}"
+                                .format(_how, _pcs))
+                    # v168: rod subtracts are NON-FATAL
+                    # and live rods are re-spanned. Field
+                    # proof (v167 log): the rod loop never
+                    # completed -- "圆角柱界完成" appears
+                    # 0 times and the reported failure is
+                    # a ROD subtract's "工具体完全在目标
+                    # 体外", not the final cut's. Two
+                    # causes: (1) a live rod's span was
+                    # anchored on AskFaceData's axis
+                    # point, whose station along the axis
+                    # is arbitrary (the offset round's
+                    # surface origin can sit at the part's
+                    # top, leaving the 0.9-long rod clear
+                    # of the pocket tool); live rods now
+                    # span 2.0 centred on the new centre's
+                    # station. (2) A rod that does not
+                    # intersect the tool protects nothing
+                    # (the spec rods' intersections are
+                    # hair-thin tangent lenses, OCC-
+                    # verified at 5.7e-05 mm3); it is now
+                    # skipped with a trace line instead of
+                    # aborting the whole cut. The final
+                    # subtract and the presence post-check
+                    # still guard the result.
+                    _rok = 0
+                    for _ri, (_ap2, _ad2, _rr2, _hh) \
+                            in enumerate(_rods):
+                        if _hh is None:
+                            _so = v_dot(
+                                [_On[i] - _ap2[i]
+                                 for i in range(3)], _ad2)
+                            _rb = [_ap2[i] + _ad2[i]
+                                   * (_so - 1.0)
+                                   for i in range(3)]
+                            _hh = 2.0
+                        else:
+                            _rb = list(_ap2)
+                        _rod, _rerr = _make_cylinder_body(
+                            work, _rb, _ad2, 2.0 * _rr2,
+                            _hh, trace=lines)
+                        if _rod is None:
+                            lines.append(
+                                "球面精确构造：柱界跳过"
+                                "（第 {0} 根创建失败：{1}）"
+                                .format(_ri + 1,
+                                        _rerr or ""))
+                            continue
+                        try:
+                            tool = subtract_body(
+                                work, tool, _rod)
+                            _rok += 1
+                        except Exception as _exc:
+                            lines.append(
+                                "球面精确构造：柱界跳过"
+                                "（第 {0} 根与工具不相交："
+                                "{1}）".format(
+                                    _ri + 1, _exc))
+                            continue
+                    lines.append(
+                        "球面精确构造：圆角柱界完成"
+                        "（成功 {0} / 共 {1} 根）".format(
+                            _rok, len(_rods)))
+            if not why:
+                # v169: face-count trace around the
+                # final subtract. The v168 field run
+                # completed every rod, the subtract
+                # raised nothing, yet the post-check
+                # found no sphere -- either the boolean
+                # feature silently did nothing (the
+                # v167 error-state lesson) or the cut
+                # carved a pocket the check cannot see.
+                # The counts distinguish the two.
+                try:
+                    _nf0 = len(tgt.GetFaces())
+                except Exception:
+                    _nf0 = -1
+                try:
+                    subtract_body(work, tgt, tool)
+                except Exception as _exc:
+                    why = "最后减法失败：{0}".format(_exc)
+                if not why:
+                    try:
+                        _nf1 = len(tgt.GetFaces())
+                    except Exception:
+                        _nf1 = -1
+                    lines.append(
+                        "球面精确构造：减法后目标面数 "
+                        "{0} → {1}".format(_nf0, _nf1))
+                    if _nf1 == _nf0:
+                        why = ("减法后面数未变，布尔可能"
+                               "未生效")
+            if not why:
+                if self._sphere_present(bodies, _On, _R):
+                    ok = True
+                else:
+                    why = "切后未检出目标球面"
+        except Exception as exc:
+            why = "{0}".format(exc)
+        if ok:
+            try:
+                sess.DeleteUndoMark(mark, "LUX sphere cut")
+            except Exception:
+                pass
+            lines.append(
+                "角部球面已由精确构造再生（球心按三相"
+                "切面重解、局部切除）| 中心 "
+                "{0:.2f}, {1:.2f}, {2:.2f}".format(
+                    _On[0], _On[1], _On[2]))
+            return True
+        try:
+            sess.UndoToMark(mark, "LUX sphere cut")
+        except Exception:
+            pass
+        try:
+            sess.DeleteUndoMark(mark, "LUX sphere cut")
+        except Exception:
+            pass
+        lines.append(
+            "球面精确构造失败（{0}），已回滚".format(why))
+        return False
+
+    def _junction_cut(self, work, bodies, rec, lines):
+        """v123, case S10: regenerate a plane chamfer-ring
+        corner patch by exact construction. The patch plane
+        is recomputed from the CURRENT neighbour planes
+        (the triple point of the two rim planes and the
+        base plane, with the original patch normal), and
+        the corner wedge is re-cut with a tight local
+        block (in-plane half extent = patch diag/2 + 0.06,
+        0.20 along the normal -- an oversized block can
+        nick a neighbouring corner, proven in the offline
+        kernel test). Every attempt runs under an undo
+        mark, verifies the block orientation before the
+        subtract and the result after it, and rolls back
+        on any mismatch."""
+        geo = rec["ring_geo"]
+        allf = []
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            try:
+                allf.extend(_b.GetFaces())
+            except Exception:
+                pass
+
+        def _find_plane(tpl, ctr, win):
+            best = None
+            bd = None
+            for f in allf:
+                pl = plane_of(self.uf, f)
+                if pl is None:
+                    continue
+                if abs(sum(pl[1][i] * tpl[1][i]
+                           for i in range(3))) < 0.999:
+                    continue
+                c = face_center(self.uf, f)
+                if c is None:
+                    continue
+                d = math.sqrt(sum(
+                    (c[i] - ctr[i]) ** 2 for i in range(3)))
+                if d <= win and (bd is None or d < bd):
+                    best = pl
+                    bd = d
+            return best
+
+        rim_cur = []
+        for (_pl0, _c0) in geo["rims"]:
+            _cur = _find_plane(_pl0, _c0, 0.6)
+            if _cur is None:
+                lines.append(
+                    "精确构造：找不到当前圈倒角面，跳过")
+                return False
+            rim_cur.append(_cur)
+        base_cur = _find_plane(
+            geo["base"], rec["ring_ctr"], 1.2)
+        if base_cur is None:
+            lines.append("精确构造：找不到当前底面，跳过")
+            return False
+        v4n = _triple_point(rim_cur[0], rim_cur[1], base_cur)
+        if v4n is None:
+            lines.append(
+                "精确构造：邻面近平行，无法定交点，跳过")
+            return False
+        n_f = list(rec["ring_plane"][1])
+        shift = [v4n[i] - geo["v4"][i] for i in range(3)]
+        ctr_n = [rec["ring_ctr"][i] + shift[i]
+                 for i in range(3)]
+        # v125: ring_ctr is a bounding-box centre, which
+        # for a tilted plane patch sits OFF the patch
+        # plane (on NEW-03 by 0.0052 mm -- the v124 facet
+        # came out shifted by exactly that amount, caught
+        # by the dual-STEP diff). Anchor the cut plane on
+        # v4n itself: project ctr_n onto the plane
+        # (original normal through v4n); only the
+        # in-plane position comes from ctr_n.
+        _off = sum((ctr_n[i] - v4n[i]) * n_f[i]
+                   for i in range(3))
+        ctr_n = [ctr_n[i] - _off * n_f[i] for i in range(3)]
+        W = list(n_f)
+        if (geo["walls"][0] is not None
+                and geo["walls"][1] is not None):
+            _w0 = _find_plane(
+                geo["walls"][0], rec["ring_ctr"], 1.2)
+            _w1 = _find_plane(
+                geo["walls"][1], rec["ring_ctr"], 1.2)
+            if _w0 is not None and _w1 is not None:
+                _cb = _triple_point(_w0, _w1, base_cur)
+                if _cb is not None and sum(
+                        (_cb[i] - v4n[i]) * W[i]
+                        for i in range(3)) < 0:
+                    W = [-_x for _x in W]
+        _ax = min(range(3), key=lambda i: abs(W[i]))
+        _a = [0.0, 0.0, 0.0]
+        _a[_ax] = 1.0
+        _aw = sum(_a[i] * W[i] for i in range(3))
+        U = [_a[i] - W[i] * _aw for i in range(3)]
+        _lu = math.sqrt(sum(_x * _x for _x in U))
+        U = [_x / _lu for _x in U]
+        V = [W[1] * U[2] - W[2] * U[1],
+             W[2] * U[0] - W[0] * U[2],
+             W[0] * U[1] - W[1] * U[0]]
+        half = rec["ring_diag"] / 2.0 + 0.06
+        origin = [ctr_n[i] - U[i] * half - V[i] * half
+                  for i in range(3)]
+        cands = []
+        for bk in bodies:
+            _b = bodies[bk]
+            if _b is None:
+                continue
+            _bb = body_box(self.uf, _b)
+            if _bb is None:
+                continue
+            if all(_bb[i] - 0.05 <= ctr_n[i]
+                   <= _bb[i + 3] + 0.05 for i in range(3)):
+                cands.append(_b)
+        if not cands:
+            cands = [_b for _b in bodies.values()
+                     if _b is not None]
+        sess = NXOpen.Session.GetSession()
+        for tgt in cands:
+            try:
+                n_before = len(tgt.GetFaces())
+            except Exception:
+                continue
+            mark = sess.SetUndoMark(
+                NXOpen.Session.MarkVisibility.Invisible,
+                "LUX junction cut")
+            ok = False
+            why = ""
+            try:
+                blk, _berr = _make_block_body(
+                    work, origin, U, V,
+                    2.0 * half, 2.0 * half, 0.20,
+                    trace=lines)
+                if blk is None:
+                    why = _berr or "块创建失败"
+                else:
+                    _bok = False
+                    _bfs = blk.GetFaces()
+                    if len(_bfs) == 6:
+                        for _bf2 in _bfs:
+                            _bp2 = plane_of(self.uf, _bf2)
+                            if _bp2 is None:
+                                continue
+                            if abs(sum(
+                                    _bp2[1][i] * n_f[i]
+                                    for i in range(3))) < 0.999:
+                                continue
+                            if abs(sum(
+                                    (_bp2[0][i] - v4n[i])
+                                    * n_f[i]
+                                    for i in range(3))) > 0.002:
+                                continue
+                            _bok = True
+                            break
+                    if not _bok:
+                        why = "块方向验证未通过"
+                    else:
+                        subtract_body(work, tgt, blk)
+                        if len(tgt.GetFaces()) \
+                                != n_before + 1:
+                            why = "切后面数变化异常"
+                        elif not self._patch_present(
+                                bodies, rec, ctr_n):
+                            why = "切后未检出目标面"
+                        else:
+                            ok = True
+            except Exception as exc:
+                why = "{0}".format(exc)
+            if ok:
+                try:
+                    sess.DeleteUndoMark(
+                        mark, "LUX junction cut")
+                except Exception:
+                    pass
+                lines.append(
+                    "倒角圈过渡块已由精确构造再生（按当前"
+                    "邻面三交点定平面、局部切除）| 中心 "
+                    "{0:.2f}, {1:.2f}, {2:.2f}".format(
+                        ctr_n[0], ctr_n[1], ctr_n[2]))
+                return True
+            try:
+                sess.UndoToMark(mark, "LUX junction cut")
+            except Exception:
+                pass
+            try:
+                sess.DeleteUndoMark(mark, "LUX junction cut")
+            except Exception:
+                pass
+            lines.append(
+                "精确构造尝试失败（{0}），已回滚".format(why))
+        return False
+
+    def run_pipeline(self, work, sel_bodies, gap, frame,
+                     frame_lines, mode):
+        """The offset pipeline (CIRCLE / SPHERE /
+        SQUARE_NEW 方形缩放）, extracted from run_once
+        in v98. Since v99 the two square methods are
+        separate dialog modes chosen by the operator:
+        SQUARE （方形分割平移法） runs run_square_flow;
+        SQUARE_NEW runs this pipeline.
+
+        `mode` is the PIPELINE mode: "CIRCLE", "SPHERE"
+        or "SQUARE_NEW". SQUARE_NEW (the user's square
+        strategy, 2026-11-27) runs the circle machinery
+        with two changes: every round and chamfer --
+        side and top alike -- is deleted and restored
+        at its ORIGINAL size (in CIRCLE the side ones
+        scale with the walls), and the remaining faces
+        shrink by the SQUARE formula (shrink_amount).
+        Returns (lines, total_ok, total_fail, check_head,
+        faces)."""
+
+        # v180: Optimize Face front pass (CIRCLE only --
+        # square is verified stable and stays untouched).
+        # v184 (case C23): DISABLED after the v183 field
+        # run. The pass itself now works (journal form),
+        # but on PM241249-B05 solid 2 it restructured the
+        # end stations -- two transition faces became NEW
+        # sphere specs and a dozen micro faces merged --
+        # and the claim arbitration (tuned on the raw
+        # structure since v176) mis-dealt the end rounds'
+        # edges: both end Y-rounds lost every claim, the
+        # web never restored (28 faces vs 61). The v182
+        # run WITHOUT the pass classified exactly (26/30
+        # via the B-surface fits) and the tangent restore
+        # completed whole. The fits path is the proven
+        # one; the helper stays in the file, unused, for
+        # a future shape class that is registered for it.
+        if mode == "CIRCLE" and frame_lines is not None:
+            frame_lines.append(
+                "优化面（前置）：已停用（v184，案例 "
+                "C23），按原实体分类")
+        # v194 (case S15): SQUARE_NEW enables the
+        # front pass. Root cause of the NEW-FX left
+        # tooth, isolated by the user's split test
+        # (2026-12-04 04:35: the teeth run separately,
+        # one passes, one still fails -- the v193
+        # mirror repair only borrowed the twin's
+        # claim): the rim segments are UF type-23
+        # blend faces, not analytic cylinders -- no
+        # AskFaceData axis (claim-gate coverage 0/6),
+        # patch-form specs, and one segment's corner
+        # claim went to a slanted plane's diagonal
+        # edge. Optimize Face converts such faces
+        # back to analytic cylinders BEFORE
+        # classification, so the segments classify
+        # and claim as ordinary rounds. The pass
+        # keeps its v180 guards (undo-wrapped,
+        # extents/face-count verified, rollback on
+        # anomaly); CIRCLE stays disabled (C23).
+        if mode == "SQUARE_NEW":
+            for _sb in sel_bodies:
+                _optimize_front_pass(
+                    work, self.uf, _sb, frame,
+                    frame_lines)
+
+        # The offset pipeline works on faces: derive every
+        # face of the selected bodies.
+        faces = []
+        for b in sel_bodies:
+            try:
+                faces.extend(list(b.GetFaces()))
+            except Exception:
+                pass
+
+        # Index every face of every involved body (for adjacency).
+        face_by_tag = {}
+        bodies = {}
+        for face in faces:
+            try:
+                fbody = face.GetBody()
+            except Exception:
+                fbody = None
+            bk = fbody.Tag if fbody is not None else 0
+            bodies[bk] = fbody
+        for b in sel_bodies:
+            bodies[b.Tag] = b
+        for bk in bodies:
+            fbody = bodies[bk]
+            if fbody is None:
+                continue
+            try:
+                for bf in fbody.GetFaces():
+                    face_by_tag[bf.Tag] = bf
+            except Exception:
+                pass
+        for face in faces:
+            face_by_tag[face.Tag] = face
+
+        def _round_is_side(_face, _axis_g):
+            # v171 (user design, 2026-12-03, step 1): a
+            # round is a SIDE round iff it does not REST
+            # on a Z-perpendicular plane. Resting means
+            # one of the faces it blends between is a
+            # horizontal plane (top / bottom / step --
+            # steps count as bottom): the shared edge
+            # then runs ALONG the round, so its midpoint
+            # projects onto the middle half of the
+            # round's axis extent. A horizontal plane
+            # that merely CAPS the round's end (a
+            # vertical round's bottom arc) projects to
+            # the end quarter and does not count -- the
+            # offline check on NEW-04 caught exactly
+            # this: the vertical corner round shares an
+            # edge with the bottom plane yet is a side
+            # round (field-proven offset, R0.10 -> 0.07).
+            if _axis_g is None:
+                return False
+            _al = math.sqrt(sum(c * c for c in _axis_g))
+            if _al < 1e-9:
+                return False
+            _ax = [c / _al for c in _axis_g]
+            _fb = face_box(self.uf, _face)
+            if _fb is None:
+                return False
+            _prs = []
+            for _cx in (_fb[0], _fb[3]):
+                for _cy in (_fb[1], _fb[4]):
+                    for _cz in (_fb[2], _fb[5]):
+                        _prs.append(_cx * _ax[0]
+                                    + _cy * _ax[1]
+                                    + _cz * _ax[2])
+            _lo = min(_prs)
+            _hi = max(_prs)
+            _span = _hi - _lo
+            if _span < 1e-6:
+                return False
+            try:
+                _edges = _face.GetEdges()
+            except Exception:
+                return False
+            for _e in _edges:
+                _mid = edge_midpoint(_e)
                 if _mid is None:
                     continue
                 for _t in edge_face_tags(self.uf, _e):
@@ -708,1285 +1889,3 @@ midpoint(_e)
             _patch = (rec.get("ftype") == FT_SPHERE
                       or _diag <= max(
                           COND["patch_diag_min"], COND["patch_diag_factor"] * rec["radius"]))
-            if _patch:
-                # v148: a SPHERE patch also records its
-                # TRUE centre (face_center is the bbox
-                # centre -- for an octant patch that is
-                # offset from the sphere centre by
-                # ~R/2 per axis). The exact construction
-                # in Phase 3a needs the true centre.
-                _sd = None
-                if rec.get("ftype") == FT_SPHERE:
-                    _sd = sphere_data(self.uf, rec["face"])
-                # v152: record the sphere's tangent
-                # planes NOW, while every original face
-                # is alive. By Phase 3 the side walls
-                # have been offset, which replaces their
-                # faces -- the classification-time tags
-                # are dead and a Phase 3 scan over recs
-                # finds only unmoved planes (the bottom),
-                # as the v148-v151 field runs showed.
-                _splanes = []
-                # v159: _nbrt must exist even when _sd
-                # is None -- the patch branch is also
-                # entered by small non-sphere rounds,
-                # and the v155 recording block sits
-                # inside `if _sd:`. On parts where a
-                # non-sphere patch appears, the append
-                # below raised UnboundLocalError and
-                # killed the whole run (v157/v158
-                # field crash, traceback in the case
-                # log 2026-12-01 17:45).
-                _nbrt = set()
-                _ctr0 = face_center(self.uf, rec["face"])
-                if _sd:
-                    _O0 = _sd[0]
-                    _R0 = rec["radius"]
-
-                    def _cap_scan(_strict):
-                        _found = {}
-                        for _tg2, _rc2 in recs.items():
-                            if _tg2 == rec["face"].Tag:
-                                continue
-                            _pl = plane_of(
-                                self.uf, _rc2["face"])
-                            if _pl is None:
-                                continue
-                            _s2 = v_dot(
-                                [_O0[i] - _pl[0][i]
-                                 for i in range(3)],
-                                _pl[1])
-                            if abs(abs(_s2) - _R0) > 0.02:
-                                continue
-                            if _strict:
-                                _ft2 = [
-                                    _O0[i]
-                                    - _s2 * _pl[1][i]
-                                    for i in range(3)]
-                                _fb2 = face_box(
-                                    self.uf, _rc2["face"])
-                                if _fb2 is None:
-                                    continue
-                                if not all(
-                                        _fb2[i] - 0.06
-                                        <= _ft2[i]
-                                        <= _fb2[i + 3] + 0.06
-                                        for i in range(3)):
-                                    continue
-                                if _ctr0 is not None and \
-                                        math.sqrt(sum(
-                                            (_ft2[i]
-                                             - _ctr0[i]) ** 2
-                                            for i in
-                                            range(3))) > max(
-                                                0.13,
-                                                1.3 * _R0):
-                                    continue
-                            _dup = False
-                            for _ex in _found.values():
-                                if abs(v_dot(
-                                        _ex[1], _pl[1])) \
-                                        > 0.999 and abs(
-                                            _ex[2]
-                                            - _s2) < 0.01:
-                                    _dup = True
-                                    break
-                            if _dup:
-                                continue
-                            _found[_tg2] = (
-                                _pl[0], _pl[1], _s2,
-                                face_center(
-                                    self.uf,
-                                    _rc2["face"]))
-                        return _found
-
-                    _spf = _cap_scan(True)
-                    if len(_spf) < 3:
-                        _spr = _cap_scan(False)
-                        if len(_spr) > len(_spf):
-                            _spf = _spr
-                    _splanes = list(_spf.values())
-                    # v155: record ALL edge-adjacent face
-                    # tags. ranked_neighbours (nbrs_by_tag)
-                    # EXCLUDES round-kind neighbours by
-                    # design, so the v153/v154 spec-rod
-                    # scan over nbrs_by_tag never saw the
-                    # ball's round neighbours (only 1 rod
-                    # was built in the v154 field run and
-                    # the X-round / bspline blends then
-                    # failed on the unprotected pocket).
-                    _nbrt = set()
-                    try:
-                        _bedges = rec["face"].GetEdges()
-                    except Exception:
-                        _bedges = []
-                    # v156: per-edge try. The ball's
-                    # degenerate pole edge can make
-                    # edge_face_tags raise; the v155
-                    # single outer try then threw away
-                    # every neighbour collected, the
-                    # scan fell back to ranked
-                    # neighbours (which exclude rounds)
-                    # and again built only 1 rod.
-                    for _e in _bedges:
-                        try:
-                            for _tg in edge_face_tags(
-                                    self.uf, _e):
-                                _nbrt.add(_tg)
-                        except Exception:
-                            continue
-                specs.append({
-                    "pair": None,
-                    "radius": rec["radius"],
-                    "center": _ctr0,
-                    "ball": True,
-                    "tag": rec["face"].Tag,
-                    "win": _win,
-                    "axis_pt": _face_axis_pt(rec["face"]),
-                    "sph_ctr": (_sd[0] if _sd else None),
-                    "sph_planes": _splanes,
-                    "nbr_tags": list(_nbrt)})
-                continue
-            ranked = ranked_neighbours(self.uf, rec["face"],
-                                       face_by_tag, recs)
-            # v191 (case S15): the axis is computed for
-            # EVERY round spec, pair-form and patch-form
-            # alike (it used to be pair-only). The claim
-            # stages' axis-line gate needs it on the
-            # patch-form rim segments.
-            _ax156 = None
-            try:
-                _fd = self.uf.Modeling.AskFaceData(
-                    rec["face"].Tag)
-                if int(_fd[0]) in (16, 17, 19):
-                    _ax156 = [float(_fd[2][0]),
-                              float(_fd[2][1]),
-                              float(_fd[2][2])]
-                    _ln = math.sqrt(sum(
-                        _c * _c for _c in _ax156))
-                    if _ln > 1e-9:
-                        _ax156 = [_c / _ln
-                                  for _c in _ax156]
-                    else:
-                        _ax156 = None
-            except Exception:
-                _ax156 = None
-            if _ax156 is None:
-                try:
-                    _ax156 = blend_axis_fit(
-                        self.uf, rec["face"],
-                        rec["radius"])
-                except Exception:
-                    _ax156 = None
-            if len(ranked) >= 2:
-                a, b = ranked[0][0], ranked[1][0]
-                # v156: record the pair walls' plane
-                # normals and the round's own axis NOW,
-                # while every original face is alive.
-                # _sphere_cut's rod scan needs them at
-                # Phase 3, when the walls have been
-                # offset (their faces replaced) and the
-                # round itself deleted -- the same
-                # dead-face trap as the sphere's tangent
-                # planes (v152). Directions survive the
-                # offset unchanged.
-                _pn156 = []
-                for _ptg in (a, b):
-                    _prc = recs.get(_ptg)
-                    _ppl = (plane_of(self.uf,
-                                     _prc["face"])
-                            if _prc else None)
-                    _pn156.append(
-                        list(_ppl[1]) if _ppl else None)
-                specs.append({
-                    "pair": (a, b),
-                    "pair_normals": _pn156,
-                    "axis_dir": _ax156,
-                    "axis_pt": _face_axis_pt(rec["face"]),
-                    "radius": rec["radius"],
-                    "center": face_center(self.uf,
-                                          rec["face"]),
-                    "ball": False,
-                    "tag": rec["face"].Tag,
-                    "win": _win})
-            else:
-                specs.append({
-                    "pair": None,
-                    "radius": rec["radius"],
-                    "axis_dir": _ax156,
-                    "axis_pt": _face_axis_pt(rec["face"]),
-                    "center": face_center(self.uf,
-                                          rec["face"]),
-                    "ball": False,
-                    "tag": rec["face"].Tag,
-                    "win": _win})
-        # Snapshot every original edge (face-tag pair +
-        # midpoint) and every round's footprint BEFORE
-        # anything is deleted. Phase 3a selects restore
-        # edges by provenance: the restored set must be
-        # exactly the original rounds' edges -- no more,
-        # no fewer (user's rule, 2026-11-19, after his
-        # parametric inspection showed one extra slanted
-        # edge selected and the corner arc segments of
-        # the vertical rounds missing).
-        orig_edges = []
-        _seen_et = set()
-        for bk in bodies:
-            _b = bodies[bk]
-            if _b is None:
-                continue
-            try:
-                _faces = _b.GetFaces()
-            except Exception:
-                continue
-            for _f in _faces:
-                try:
-                    _edges = _f.GetEdges()
-                except Exception:
-                    continue
-                for _e in _edges:
-                    if _e.Tag in _seen_et:
-                        continue
-                    _seen_et.add(_e.Tag)
-                    _tags = edge_face_tags(self.uf, _e)
-                    if len(_tags) != 2:
-                        continue
-                    _mid = edge_midpoint(_e)
-                    if _mid is None:
-                        continue
-                    try:
-                        _verts = [(float(v.X), float(v.Y),
-                                   float(v.Z))
-                                  for v in _e.GetVertices()]
-                    except Exception:
-                        _verts = None
-                    orig_edges.append(
-                        ((min(_tags), max(_tags)), _mid,
-                         _verts))
-        footprints_all = []
-        nbrs_by_tag = {}
-        for rec in round_recs:
-            nbrs = set()
-            try:
-                for _e in rec["face"].GetEdges():
-                    for _t in edge_face_tags(self.uf, _e):
-                        if _t != rec["face"].Tag:
-                            nbrs.add(_t)
-            except Exception:
-                pass
-            nbrs_by_tag[rec["face"].Tag] = nbrs
-        for rec in round_recs:
-            fb = face_box(self.uf, rec["face"])
-            if fb is None:
-                continue
-            diag = math.sqrt(sum(
-                (fb[3 + i] - fb[i]) ** 2 for i in range(3)))
-            patch = (rec.get("ftype") == FT_SPHERE
-                     or diag <= max(
-                         COND["patch_diag_min"], COND["patch_diag_factor"] * rec["radius"]))
-            nbrs = nbrs_by_tag.get(rec["face"].Tag, set())
-            allowed = set(nbrs)
-            if patch:
-                # A corner patch's own segment can border
-                # a face the patch itself never touched --
-                # e.g. the arc between the level's top face
-                # and the kept side round: the top face
-                # touched the patch's neighbouring
-                # cylinders. Allow neighbours of the
-                # patch's round neighbours as well.
-                for _t in nbrs:
-                    if _t in nbrs_by_tag:
-                        allowed |= nbrs_by_tag[_t]
-            footprints_all.append({
-                "tag": rec["face"].Tag,
-                "radius": rec["radius"],
-                "center": face_center(self.uf, rec["face"]),
-                # A round's replacement edge hugs the round
-                # (within ~0.75R of its centre). The old
-                # bbox window spanned millimetres on long
-                # cylinders and swallowed unrelated edges
-                # half a millimetre away (the kept step
-                # rounds' lower boundary edges, v55).
-                "win": max(0.3, 0.75 * rec["radius"]),
-                # The v55 footprint window (bbox
-                # half-diagonal + 0.3), kept for the
-                # v55-parameter fallback in Phase 3a.
-                "win55": diag / 2.0 + 0.3,
-                "patch": patch,
-                "allowed": allowed,
-                "claimed": 0})
-        deleted_rounds = 0
-        kept_rounds = []
-        kept_chamfers = []
-        chamfer_recs = [recs[t] for t in recs
-                        if recs[t].get("kind") == "chamfer"]
-        cone_recs = []
-        # ---- Phase 1.44 (v141, case S14): a cone face
-        # coaxial under a corner round -- the transition
-        # where the round's vertical corner flares into
-        # the drafted skirt (NEW-04 east foot: an R0.050
-        # round over a 5.71 deg cone on the same axis).
-        # Neither DeleteFace type can heal the round
-        # while the cone is present (the extended walls'
-        # edge has no surface to terminate on), and
-        # offsetting the cone while the round is kept
-        # fails the same way. The pair is therefore
-        # deleted TOGETHER (the heal then closes with
-        # planes only) and the cone is rebuilt exactly
-        # in Phase 3g. Engagement is never loose pattern
-        # matching: the exactness invariant is VERIFIED
-        # from the recorded data -- with T the corner's
-        # translation (solved from the round's two pair
-        # walls: T.n_w = -d_w and T.axis = 0), every
-        # neighbour plane P of the cone must satisfy
-        # (shift_P - T).n_P = 0, i.e. relative to the
-        # translated cone the plane only slides within
-        # itself, so tangency is preserved exactly and
-        # the scaled cone IS the original cone translated
-        # by T. SQUARE_NEW only (circle offsets the pair
-        # together and needs none of this).
-        if mode == "SQUARE_NEW":
-            _cham_tags = set()
-            for _r in chamfer_recs:
-                _cham_tags.add(_r["face"].Tag)
-            _round_by_tag = {}
-            for _r in round_recs:
-                _round_by_tag[_r["face"].Tag] = _r
-
-            def _solve3(r1, b1, r2, b2, r3, b3):
-                _c23 = cross(r2, r3)
-                _det = v_dot(r1, _c23)
-                if abs(_det) < 1e-9:
-                    return None
-                _c31 = cross(r3, r1)
-                _c12 = cross(r1, r2)
-                return [(b1 * _c23[i] + b2 * _c31[i]
-                         + b3 * _c12[i]) / _det
-                        for i in range(3)]
-
-            def _cone_spec(rec):
-                try:
-                    _cd = cone_data(self.uf, rec["face"])
-                    if _cd is None:
-                        return None
-                    _apt, _adir, _rref, _half = _cd
-                    if _half > 0.44 or _half < 0.005:
-                        return None
-                    _fb = face_box(self.uf, rec["face"])
-                    if _fb is None:
-                        return None
-                    _dg = math.sqrt(sum(
-                        (_fb[3 + i] - _fb[i]) ** 2
-                        for i in range(3)))
-                    if _dg > 0.75:
-                        return None
-                    _sspan = []
-                    for _ci in (0, 1):
-                        for _cj in (0, 1):
-                            for _ck in (0, 1):
-                                _cp = [
-                                    _fb[0] + (_fb[3]
-                                              - _fb[0])
-                                    * _ci,
-                                    _fb[1] + (_fb[4]
-                                              - _fb[1])
-                                    * _cj,
-                                    _fb[2] + (_fb[5]
-                                              - _fb[2])
-                                    * _ck]
-                                _sspan.append(v_dot(
-                                    [_cp[i] - _apt[i]
-                                     for i in range(3)],
-                                    _adir))
-                    _ntags = set()
-                    for _e in rec["face"].GetEdges():
-                        for _t in edge_face_tags(
-                                self.uf, _e):
-                            _ntags.add(_t)
-                    _ntags.discard(rec["face"].Tag)
-                    if not _ntags or len(_ntags) > 6:
-                        return None
-                    if any(_t in _cham_tags
-                           for _t in _ntags):
-                        return None
-                    _rn = [_round_by_tag[_t]
-                           for _t in _ntags
-                           if _t in _round_by_tag]
-                    if len(_rn) != 1:
-                        return None
-                    _rrec = _rn[0]
-                    if _rrec.get("ftype") != FT_CYLINDER:
-                        return None
-                    if "cone_tag" in _rrec:
-                        return None
-                    _planes = []
-                    for _t in _ntags:
-                        if _t == _rrec["face"].Tag:
-                            continue
-                        _nr = recs.get(_t)
-                        if (_nr is None or _nr.get(
-                                "ftype") != FT_PLANE):
-                            return None
-                        _planes.append(_nr)
-                    if len(_planes) < 2:
-                        return None
-                    _rd = axis_data(self.uf,
-                                    _rrec["face"])
-                    if _rd is None:
-                        return None
-                    _rpt, _rdir = _rd
-                    if abs(v_dot(_adir, _rdir)) < 0.99996:
-                        return None
-                    if _pt_line_dist(_apt, _rpt,
-                                     _rdir) > 0.01:
-                        return None
-                    if _pt_line_dist(_rpt, _apt,
-                                     _adir) > 0.01:
-                        return None
-                    # Widening direction + half-angle
-                    # cross-check from sampled points
-                    # (AskFaceProps, the blend_axis_fit
-                    # pattern): the radius must grow
-                    # linearly along the axis with slope
-                    # tan(half).
-                    _tan = math.tan(_half)
-                    _uv = self.uf.Modeling.AskFaceUvMinmax(
-                        rec["face"].Tag)
-                    _ss = []
-                    for _fi in (0.25, 0.5, 0.75):
-                        for _fj in (0.25, 0.5, 0.75):
-                            _u = (float(_uv[0]) + (
-                                float(_uv[1])
-                                - float(_uv[0])) * _fi)
-                            _v = (float(_uv[2]) + (
-                                float(_uv[3])
-                                - float(_uv[2])) * _fj)
-                            _res = self.uf.Modeling.\
-                                AskFaceProps(
-                                    rec["face"].Tag,
-                                    [_u, _v])
-                            _p = [float(_res[0][0]),
-                                  float(_res[0][1]),
-                                  float(_res[0][2])]
-                            _rel = [_p[i] - _apt[i]
-                                    for i in range(3)]
-                            _s = v_dot(_rel, _adir)
-                            _rad = [_rel[i]
-                                    - _s * _adir[i]
-                                    for i in range(3)]
-                            _ss.append((
-                                _s, math.sqrt(sum(
-                                    c * c for c in _rad))))
-                    _smin = min(_ss, key=lambda q: q[0])
-                    _smax = max(_ss, key=lambda q: q[0])
-                    if _smax[0] - _smin[0] <= 0.01:
-                        return None
-                    _slope = ((_smax[1] - _smin[1])
-                              / (_smax[0] - _smin[0]))
-                    if (abs(abs(_slope) - _tan)
-                            > 0.02 * _tan + 0.002):
-                        return None
-                    _widen = 1.0 if _slope > 0 else -1.0
-                    # Corner translation T from the
-                    # round's two pair walls.
-                    _ranked = ranked_neighbours(
-                        self.uf, _rrec["face"],
-                        face_by_tag, recs)
-                    if len(_ranked) < 2:
-                        return None
-                    _walls = []
-                    for _wi in (0, 1):
-                        _wr = recs.get(_ranked[_wi][0])
-                        if (_wr is None or _wr.get(
-                                "ftype") != FT_PLANE):
-                            return None
-                        _walls.append((
-                            face_normal(self.uf,
-                                        _wr["face"]),
-                            _wr.get("d", 0.0)))
-                    _T = _solve3(
-                        _walls[0][0], -_walls[0][1],
-                        _walls[1][0], -_walls[1][1],
-                        _adir, 0.0)
-                    if _T is None:
-                        return None
-                    # The exactness invariant on every
-                    # neighbour plane of the cone.
-                    _skirts = []
-                    for _nr in _planes:
-                        _pn = face_normal(
-                            self.uf, _nr["face"])
-                        _sh = [-_nr.get("d", 0.0)
-                               * _pn[i] for i in range(3)]
-                        _res = abs(v_dot(
-                            [_sh[i] - _T[i]
-                             for i in range(3)], _pn))
-                        if _res > 1e-4:
-                            return None
-                        if abs(v_dot(_pn, _adir)) < 0.9:
-                            _pc = face_center(
-                                self.uf, _nr["face"])
-                            if _pc is None:
-                                return None
-                            _skirts.append((_pc, _pn))
-                    if not _skirts:
-                        return None
-                    return {
-                        "round_tag": _rrec["face"].Tag,
-                        "axis_pt": _apt, "axis_dir": _adir,
-                        "r_ref": _rref, "half": _half,
-                        "widen": _widen, "T": _T,
-                        "s_lo": min(_sspan),
-                        "s_hi": max(_sspan),
-                        "ctr": face_center(
-                            self.uf, rec["face"]),
-                        "diag": _dg,
-                        "round_ctr": face_center(
-                            self.uf, _rrec["face"]),
-                        "round_radius": _rrec["radius"],
-                        "skirts": _skirts,
-                        "_rrec": _rrec}
-                except Exception:
-                    return None
-
-            for tag in recs:
-                rec = recs[tag]
-                if rec.get("ftype") != FT_CONE:
-                    continue
-                if rec.get("kind") != "offset":
-                    continue
-                _spec = _cone_spec(rec)
-                if _spec is None:
-                    continue
-                _rrec = _spec.pop("_rrec")
-                rec["cone_patch"] = _spec
-                _rrec["cone_tag"] = tag
-                cone_recs.append(rec)
-                lines.append(
-                    "圆锥过渡 半角 {0:.2f}° | 与圆角 "
-                    "R{1:.3f} 同轴（判定为圆角的圆锥"
-                    "过渡，成组删除、精确重建）| 中心 "
-                    "{2}".format(
-                        math.degrees(_spec["half"]),
-                        _rrec["radius"],
-                        ("{0:.2f}, {1:.2f}, {2:.2f}"
-                         .format(_spec["ctr"][0],
-                                 _spec["ctr"][1],
-                                 _spec["ctr"][2]))
-                        if _spec["ctr"] else "-"))
-        # ---- Phase 1.45 (v109, case S9; user rule
-        # 2026-11-28: analyse first whether a corner
-        # face is a CHAMFER feature or a slanted face --
-        # a chamfer feature takes the chamfer method):
-        # a micro face at a corner touching at least
-        # two chamfers is a corner patch of that
-        # chamfer ring (a hand chamfer around the whole
-        # ring regenerates it -- user verified manually
-        # 2026-11-28). It is NOT a slanted face: never
-        # offset it; Phase 3b harvests the ring edges
-        # around it into the grouped chamfer, and
-        # Phase 3e verifies the regeneration.
-        # SQUARE_NEW and CIRCLE (v141, case C13: in
-        # circle the patches used to be offset as
-        # ordinary faces, which displaced every ring
-        # corner they belong to; the offline candidate
-        # check on the circle regression part CC145
-        # finds zero candidates there, so enabling the
-        # judgement for circle changes nothing on it).
-        ring_patches = []
-        if mode in ("SQUARE_NEW", "CIRCLE"):
-            _cham_by_tag = {}
-            for _r in chamfer_recs:
-                _cham_by_tag[_r["face"].Tag] = _r
-            for tag in recs:
-                rec = recs[tag]
-                if rec.get("kind") != "offset":
-                    continue
-                if rec.get("d", 0.0) < MIN_D:
-                    continue
-                _fb = face_box(self.uf, rec["face"])
-                if _fb is None:
-                    continue
-                _dg = math.sqrt(sum(
-                    (_fb[3 + i] - _fb[i]) ** 2
-                    for i in range(3)))
-                if _dg > 0.35:
-                    continue
-                _ntags = set()
-                try:
-                    for _e in rec["face"].GetEdges():
-                        for _t in edge_face_tags(
-                                self.uf, _e):
-                            _ntags.add(_t)
-                except Exception:
-                    _ntags = set()
-                _chams = [_cham_by_tag[_t] for _t in _ntags
-                          if _t in _cham_by_tag]
-                if len(_chams) < 2:
-                    continue
-                _legs = {}
-                for _cr in _chams:
-                    _lg = round(_cr["chamfer"]["leg"], 3)
-                    _legs[_lg] = _legs.get(_lg, 0) + 1
-                _leg = max(_legs, key=lambda k: _legs[k])
-                _base = None
-                for _cr in _chams:
-                    for _pt in _cr["chamfer"]["pair"]:
-                        _pr = recs.get(_pt)
-                        if (_pr is not None
-                                and _pr.get("nl") is not None
-                                and abs(_pr["nl"][2]) > 0.9):
-                            _base = _pt
-                            break
-                    if _base is not None:
-                        break
-                if _base is None:
-                    continue
-                rec["ring_patch"] = _leg
-                rec["ring_chain"] = any(
-                    _cr["chamfer"].get("chain")
-                    for _cr in _chams)
-                rec["ring_chain_planes"] = []
-                for _cr in _chams:
-                    if not _cr["chamfer"].get("chain"):
-                        continue
-                    _pl = plane_of(self.uf, _cr["face"])
-                    if _pl is None:
-                        continue
-                    rec["ring_chain_planes"].append(
-                        (_pl[1], face_center(
-                            self.uf, _cr["face"])))
-                rec["ring_ctr"] = face_center(
-                    self.uf, rec["face"])
-                rec["ring_diag"] = _dg
-                rec["ring_base"] = _base
-                # v136, case S12: ring_rims keeps ONLY
-                # the rim-band chamfers -- those whose
-                # pair contains the ring base. A patch
-                # can also touch VERTICAL chamfers (the
-                # tall post's facets 75/78 touch its
-                # full-height corner chamfers 67/68,
-                # whose pair is wall+wall). Counting
-                # those let the Phase 3b harvest gate
-                # pass in the SIDE group, one group
-                # before the rim band restores: the
-                # harvest appended the post's long foot
-                # edges into the vertical chamfers' call
-                # and the feature wrecked the post (one
-                # giant cone, walls eaten, the restored
-                # round cut to a stub). The band chamfers
-                # are the ones the corner solution forms
-                # against; the gate must wait for them.
-                rec["ring_rims"] = [
-                    _cr["face"].Tag for _cr in _chams
-                    if _base in _cr["chamfer"]["pair"]]
-                rec["ring_plane"] = plane_of(
-                    self.uf, rec["face"])
-                # v123, case S10: record the exact
-                # construction data for this patch -- the
-                # original planes of its two (non-chain)
-                # rim chamfers and of the base, the rims'
-                # wall planes, and the triple point where
-                # the two rim planes meet the base plane.
-                # Phase 3f recomputes the patch plane from
-                # the CURRENT neighbour planes when the
-                # grouped chamfer does not regenerate it.
-                rec["ring_geo"] = None
-                _rims = []
-                for _cr in _chams:
-                    if _cr["chamfer"].get("chain"):
-                        continue
-                    _rp = plane_of(self.uf, _cr["face"])
-                    if _rp is None:
-                        continue
-                    _wp = None
-                    for _pt in _cr["chamfer"]["pair"]:
-                        if _pt == _base:
-                            continue
-                        _wr = recs.get(_pt)
-                        if _wr is not None:
-                            _wp = plane_of(
-                                self.uf, _wr["face"])
-                        break
-                    _rims.append((_rp, face_center(
-                        self.uf, _cr["face"]), _wp))
-                _bp = plane_of(
-                    self.uf, recs[_base]["face"])
-                if len(_rims) >= 2 and _bp is not None:
-                    _v4 = _triple_point(
-                        _rims[0][0], _rims[1][0], _bp)
-                    if _v4 is not None:
-                        rec["ring_geo"] = {
-                            "rims": [(_rims[0][0],
-                                      _rims[0][1]),
-                                     (_rims[1][0],
-                                      _rims[1][1])],
-                            "walls": [_rims[0][2],
-                                      _rims[1][2]],
-                            "base": _bp,
-                            "v4": _v4}
-                ring_patches.append(rec)
-            if ring_patches:
-                lines.append(
-                    "倒角圈过渡块：{0} 个（判定为倒角"
-                    "特征，随整圈倒角成组恢复，不按斜面"
-                    "偏置）".format(len(ring_patches)))
-
-        # ---- v144, case C13: record exact-construction
-        # data for CONE ring patches. A cone patch is
-        # the corner solution between its coaxial round
-        # and its two neighbouring plane patches; when
-        # those neighbours are themselves rebuilt late
-        # (Phase 3f), the patch never re-forms (circle
-        # runs 2026-11-30/12-01: the two north cones
-        # stayed missing through v141-v143). Phase 3g
-        # rebuilds it with _cone_cut, anchored on the
-        # coaxial round's current axis.
-        for rec in ring_patches:
-            if rec.get("ftype") != FT_CONE:
-                continue
-            _c_ctr = face_center(self.uf, rec["face"])
-            _c_str = ("{0:.2f}, {1:.2f}, {2:.2f}".format(
-                _c_ctr[0], _c_ctr[1], _c_ctr[2])
-                if _c_ctr else "-")
-            try:
-                _cd = cone_data(self.uf, rec["face"])
-            except Exception:
-                _cd = None
-            if _cd is None:
-                lines.append(
-                    "圆锥过渡块规格未记录（中心 {0}：读不到"
-                    "锥面数据）".format(_c_str))
-                continue
-            _cpt, _cdir, _cr, _chalf = _cd
-            _fb = face_box(self.uf, rec["face"])
-            if _fb is None:
-                continue
-            _ss = []
-            for _cx in (_fb[0], _fb[3]):
-                for _cy in (_fb[1], _fb[4]):
-                    for _cz in (_fb[2], _fb[5]):
-                        _ss.append(v_dot(
-                            [_cx - _cpt[0], _cy - _cpt[1],
-                             _cz - _cpt[2]], _cdir))
-            _smp = []
-            try:
-                for _e in rec["face"].GetEdges():
-                    _mp = edge_midpoint(_e)
-                    if _mp is not None:
-                        _smp.append(_mp)
-                    try:
-                        for _vx in _e.GetVertices():
-                            _smp.append([_vx.X, _vx.Y,
-                                         _vx.Z])
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            _widen = None
-            if len(_smp) >= 2:
-                _pr = []
-                for _p in _smp:
-                    _s = v_dot([_p[i] - _cpt[i]
-                                for i in range(3)], _cdir)
-                    _rad = math.sqrt(max(0.0, sum(
-                        (_p[i] - _cpt[i]) ** 2
-                        for i in range(3)) - _s * _s))
-                    _pr.append((_s, _rad))
-                _pr.sort()
-                if abs(_pr[-1][0] - _pr[0][0]) > 1e-6:
-                    _widen = 1.0 if _pr[-1][1] \
-                        >= _pr[0][1] else -1.0
-            if _widen is None:
-                lines.append(
-                    "圆锥过渡块规格未记录（中心 {0}：展宽"
-                    "方向判不出）".format(_c_str))
-                continue
-            _ntags = set()
-            try:
-                for _e in rec["face"].GetEdges():
-                    for _t in edge_face_tags(self.uf, _e):
-                        if _t != rec["face"].Tag:
-                            _ntags.add(_t)
-            except Exception:
-                pass
-            _patch_tags = set(
-                _r["face"].Tag for _r in ring_patches)
-            _skirts = []
-            _round = None
-            for _t in _ntags:
-                _nr = recs.get(_t)
-                if _nr is None:
-                    continue
-                if _t in _patch_tags \
-                        and _nr.get("ftype") == FT_PLANE:
-                    _pl = plane_of(self.uf, _nr["face"])
-                    if _pl is not None:
-                        _skirts.append((
-                            face_center(self.uf,
-                                        _nr["face"]),
-                            _pl[1]))
-                elif _nr.get("ftype") == FT_CYLINDER \
-                        and _nr.get("radius") is not None:
-                    # v146: do not gate on kind ==
-                    # "round" -- in CIRCLE the coaxial
-                    # ring rounds are offset-class faces
-                    # (classification: 侧边→偏置缩放,
-                    # field log 2026-12-01 00:56), so
-                    # v144/v145 found no anchor round
-                    # and recorded no spec at all.
-                    _ad = axis_data(self.uf, _nr["face"])
-                    if _ad is not None \
-                            and abs(v_dot(_ad[1], _cdir)) \
-                            > 0.999 \
-                            and _pt_line_dist(
-                                _cpt, _ad[0],
-                                _ad[1]) < 0.05:
-                        _round = _nr
-            # v145: v144's capture failed SILENTLY for
-            # both north cone patches (field log
-            # 2026-12-01 00:32: no spec recorded, the
-            # patches fell back to the Phase 3e failure).
-            # Fallback pass: a plane neighbour serves as
-            # a skirt whether or not it is itself a ring
-            # patch, and the patch's (single) adjacent
-            # round serves as the anchor when the strict
-            # coaxial test missed it. Every outcome is
-            # traced -- a silent skip is how v144 lost
-            # a whole run's diagnosis.
-            _fb_used = False
-            if len(_skirts) != 2 or _round is None:
-                _fb_used = True
-                for _t in _ntags:
-                    _nr = recs.get(_t)
-                    if _nr is None:
-                        continue
-                    if len(_skirts) < 2 \
-                            and _nr.get("ftype") == FT_PLANE:
-                        _pl = plane_of(self.uf,
-                                       _nr["face"])
-                        if _pl is not None and not any(
-                                abs(v_dot(_pl[1], _s[1]))
-                                > 0.999 for _s in _skirts):
-                            _skirts.append((
-                                face_center(
-                                    self.uf,
-                                    _nr["face"]),
-                                _pl[1]))
-                    if _round is None \
-                            and _nr.get("ftype") \
-                            == FT_CYLINDER \
-                            and _nr.get("radius") is not None:
-                        _round = _nr
-            if len(_skirts) != 2 or _round is None:
-                lines.append(
-                    "圆锥过渡块规格未记录（中心 {0}：平面"
-                    "邻面 {1} 个、圆角 {2}）".format(
-                        _c_str,
-                        len(_skirts),
-                        "有" if _round is not None
-                        else "无"))
-                continue
-            lines.append(
-                "圆锥过渡块规格已记录（中心 {0}{1}）"
-                .format(_c_str,
-                        "，采宽松匹配" if _fb_used
-                        else ""))
-            # v148: the patch's angular sector around
-            # its axis, from its own vertices (the two
-            # extreme radial directions). _cone_cut's
-            # radial sector blocks are derived from the
-            # skirt normals, which degenerates when a
-            # skirt is the bottom plane (its normal is
-            # parallel to the axis) -- the ring patches'
-            # neighbour structure. The vertex sector is
-            # the patch's true boundary.
-            _vdirs = []
-            try:
-                for _vx in rec["face"].GetVertices():
-                    _vp = [_vx.X, _vx.Y, _vx.Z]
-                    _rel = [_vp[i] - _cpt[i]
-                            for i in range(3)]
-                    _axd = v_dot(_rel, _cdir)
-                    _perp = [_rel[i] - _axd * _cdir[i]
-                             for i in range(3)]
-                    _lp = math.sqrt(sum(
-                        _x * _x for _x in _perp))
-                    if _lp > 0.01:
-                        _vdirs.append([_x / _lp
-                                       for _x in _perp])
-            except Exception:
-                _vdirs = []
-            _sector = None
-            if len(_vdirs) >= 2:
-                _bp2 = None
-                _ba = -2.0
-                for _i2 in range(len(_vdirs)):
-                    for _j2 in range(_i2 + 1,
-                                      len(_vdirs)):
-                        _ca = v_dot(_vdirs[_i2],
-                                    _vdirs[_j2])
-                        if _ca < _ba:
-                            _ba = _ca
-                            _bp2 = (_vdirs[_i2],
-                                    _vdirs[_j2])
-                if _bp2 is not None and _ba < 0.999:
-                    _sector = [list(_bp2[0]),
-                               list(_bp2[1])]
-            rec["ring_cone"] = {
-                "axis_pt": list(_cpt),
-                "axis_dir": list(_cdir),
-                "r_ref": _cr, "half": _chalf,
-                "widen": _widen,
-                "s_lo": min(_ss), "s_hi": max(_ss),
-                "skirts": _skirts,
-                "sector": _sector,
-                "patch": True,
-                "round_ctr": face_center(
-                    self.uf, _round["face"]),
-                "round_radius": _round["radius"],
-                "ctr": face_center(self.uf, rec["face"]),
-                "diag": rec["ring_diag"],
-                "T": None}
-
-        # ---- Phase 1.5 (v106, case S9; user ruling
-        # 2026-11-28, option c): micro transition faces
-        # sandwiched between delete+restore features are
-        # offset BEFORE anything is deleted, then the
-        # features are deleted and restored as usual. On
-        # PM261073-M05-NEW-02 two slanted facets (0.011 /
-        # 0.005 mm^2) at a boss's bottom-rim corner were
-        # swallowed by the DeleteFace heal while their
-        # neighbouring rim chamfers were deleted, and
-        # then failed the main offset ("missing face").
-        # A candidate is an ordinary offset face with a
-        # tiny footprint (bbox diagonal <= 0.35 mm) and
-        # at least two feature neighbours. SQUARE_NEW
-        # only. A face whose pre-offset fails keeps its
-        # normal turn in Phase 2.
-        pre_done_recs = []
-        if mode == "SQUARE_NEW":
-            _feat_tags = set()
-            for _r in round_recs + chamfer_recs:
-                _feat_tags.add(_r["face"].Tag)
-            for tag in recs:
-                rec = recs[tag]
-                if "ring_patch" in rec:
-                    continue
-                if rec.get("kind") != "offset":
-                    continue
-                if rec.get("d", 0.0) < MIN_D:
-                    continue
-                _fb = face_box(self.uf, rec["face"])
-                if _fb is None:
-                    continue
-                _dg = math.sqrt(sum(
-                    (_fb[3 + i] - _fb[i]) ** 2
-                    for i in range(3)))
-                if _dg > 0.35:
-                    continue
-                _nf = 0
-                try:
-                    _ntags = set()
-                    for _e in rec["face"].GetEdges():
-                        for _t in edge_face_tags(
-                                self.uf, _e):
-                            _ntags.add(_t)
-                    _nf = sum(1 for _t in _ntags
-                              if _t in _feat_tags)
-                except Exception:
-                    _nf = 0
-                if _nf < 2:
-                    continue
-                rec["pre_ctr"] = face_center(
-                    self.uf, rec["face"])
-                try:
-                    offset_group(work, [rec["face"]],
-                                 rec["d"])
-                    rec["pre_done"] = True
-                    pre_done_recs.append(rec)
-                except Exception as exc:
-                    lines.append(
-                        "微小过渡面先行偏置失败（{0}），"
-                        "留待主偏置".format(exc))
-            if pre_done_recs:
-                lines.append(
-                    "微小过渡面先行偏置：{0} 个面"
-                    "（先偏置，再删倒角/圆角）".format(
-                        len(pre_done_recs)))
-        # v172 (case C14): cluster filler faces -- B-surface
-        # patches that fit neither plane, cylinder nor
-        # sphere (corner fillers between rounds). The
-        # user's manual delete took them with the rounds
-        # (PM241249-B05 faces 22/30); a corner-centre patch
-        # (3+ plane neighbours -- that part's ball patch)
-        # stays and offsets with the body. A filler has no
-        # radius: it is deleted with the features, and its
-        # site is covered by the neighbouring rounds'
-        # tangent-chain blends in Phase 3. CIRCLE only.
-        filler_recs = []
-        if mode == "CIRCLE":
-            _del_tags = set()
-            for _r in (round_recs + chamfer_recs
-                       + cone_recs):
-                try:
-                    _del_tags.add(_r["face"].Tag)
-                except Exception:
-                    pass
-            for _tag in recs:
-                _r = recs[_tag]
-                if not _r.get("unrecognized"):
-                    continue
-                if "ring_patch" in _r or "cone_patch" in _r:
-                    continue
-                _ntags = set()
-                try:
-                    for _e in _r["face"].GetEdges():
-                        for _t in edge_face_tags(self.uf, _e):
-                            _ntags.add(_t)
-                except Exception:
-                    continue
-                if not (_ntags & _del_tags):
-                    continue
-                _npl = 0
-                for _t in _ntags:
-                    _nf = face_by_tag.get(_t)
-                    if _nf is not None and plane_of(
-                            self.uf, _nf) is not None:
-                        _npl += 1
-                if _npl >= 3:
-                    continue
-                _r["filler"] = True
-                filler_recs.append(_r)
-                _fc9 = face_center(self.uf, _r["face"])
-                lines.append(
-                    "过渡面（未拟合）随特征删除 | 中心 "
-                    "({0})".format(
-                        "{0:.2f}, {1:.2f}, {2:.2f}".format(
-                            _fc9[0], _fc9[1], _fc9[2])
-                        if _fc9 else "-"))
-        # v173 (case C14d): filler faces also get restore
-        # specs. In the v172 field run the corner rounds
-        # next to the fillers could not terminate (NX:
-        # "不能终止圆角面") because the filler sites
-        # carried no seeds -- the user's manual blend
-        # seeded the corner patch's own rim edges. A
-        # filler takes a PATCH spec at the largest radius
-        # of a deleted round it touches; the corner claim
-        # machinery then picks the nearest connector edge
-        # at its site in Phase 3a. sph_ctr stays None, so
-        # the sphere constructions skip it.
-        for _r in filler_recs:
-            _nt2 = set()
-            try:
-                for _e in _r["face"].GetEdges():
-                    for _t in edge_face_tags(self.uf, _e):
-                        _nt2.add(_t)
-            except Exception:
-                pass
-            _rad = None
-            for _t in _nt2:
-                _nr = recs.get(_t)
-                if _nr is not None \
-                        and _nr.get("kind") == "round" \
-                        and (_rad is None
-                             or _nr["radius"] > _rad):
-                    _rad = _nr["radius"]
-            _fc8 = _r.get("ctr0") or face_center(
-                self.uf, _r["face"])
-            if _rad is None:
-                lines.append(
-                    "过渡面无相邻圆角，未建恢复规格 | "
-                    "中心 ({0})".format(
-                        "{0:.2f}, {1:.2f}, {2:.2f}".format(
-                            _fc8[0], _fc8[1], _fc8[2])
-                        if _fc8 else "-"))
-                continue
-            _fb2 = face_box(self.uf, _r["face"])
-            _win2 = 1.0
-            if _fb2 is not None:
-                _win2 = math.sqrt(sum(
-                    (_fb2[3 + i] - _fb2[i]) ** 2
-                    for i in range(3))) / 2.0 + 0.4
-            specs.append({
-                "pair": None,
-                "radius": _rad,
-                "center": _fc8,
-                "ball": True,
-                "tag": _r["face"].Tag,
-                "win": _win2,
-                "sph_ctr": None,
-                "sph_planes": [],
-                "nbr_tags": list(_nt2)})
-            _r["filler_spec"] = True
-        deleted_tags = set()
-        # v134, case S11: the delete order is LOAD-
-        # BEARING -- do not sort it. v133 sorted the
-        # delete list by face centre and the combined
-        # DeleteFace call failed on the native part
-        # (6 chamfers + 1 round undeletable even in two
-        # fallback passes), while the classification
-        # order -- the body's own face order -- deleted
-        # all 36 features cleanly in every v125-v131
-        # run. NX's heal follows the presented sequence;
-        # a geometrically sorted sequence is
-        # topologically random to it.
-        delete_recs = (round_recs + chamfer_recs + cone_recs
-                       + filler_recs)
-        if delete_recs:
-            # First design: ALL rounds/chamfers come off in
-            # ONE Delete Face operation; if that fails, fall
-            # back to one face at a time.
-            dfaces = [rec["face"] for rec in delete_recs]
-            try:
-                delete_faces(work, dfaces)
-                for f in dfaces:
-                    deleted_tags.add(f.Tag)
-            except Exception:
-                for rec in delete_recs:
-                    # v126, case S11: re-find the face by
-                    # tag on the CURRENT bodies first --
-                    # deleting one feature can invalidate a
-                    # neighbour's classification-time object
-                    # (CS-NEW: a frustum round answered
-                    # "no face selected" and the leftover
-                    # face poisoned its whole cluster). A
-                    # tag already gone means a neighbour's
-                    # heal absorbed the face, which for a
-                    # delete+restore feature IS a completed
-                    # delete.
-                    _tag = rec["face"].Tag
-                    if _tag in deleted_tags:
-                        continue
-                    if ("cone_patch" in rec
-                            and rec["cone_patch"]["round_tag"]
-                            not in deleted_tags):
-                        # v141: a cone patch is deleted solo
-                        # only once its round is already gone;
-                        # until then the pair attempts at the
-                        # round's turns own it, and a cone that
-                        # is never deleted is released to the
-                        # offset class below.
-                        continue
-                    _cur = None
-                    for _bk in bodies:
-                        _bb2 = bodies[_bk]
-                        if _bb2 is None:
-                            continue
-                        try:
-                            for _bf2 in _bb2.GetFaces():
-                                if _bf2.Tag == _tag:
-                                    _cur = _bf2
-                                    break
-                        except Exception:
-                            pass
-                        if _cur is not None:
-                            break
-                    if _cur is None:
-                        deleted_tags.add(_tag)
-                        continue
-                    _cc = face_center(self.uf, _cur)
-                    try:
-                        delete_faces(work, [_cur])
-                        deleted_tags.add(_tag)
-                    except Exception as exc:
-                        if "cone_patch" in rec:
-                            # v141: the cone's solo delete
-                            # failed after its round was
-                            # already deleted; the release
-                            # step below returns it to the
-                            # offset class (v140 behaviour).
-                            pass
-                        elif rec.get("filler"):
-                            # v172 (case C14): a filler
-                            # that refuses to delete stays
-                            # and offsets with the body in
-                            # Phase 2 -- the manual flow's
-                            # outcome for a missed face.
-                            lines.append(
-                                "过渡面删除失败，保留随侧面"
-                                "偏置 | 中心 ({0})".format(
-                                    "{0:.2f}, {1:.2f}, "
-                                    "{2:.2f}".format(
-                                        _cc[0], _cc[1],
-                                        _cc[2])
-                                    if _cc else "-"))
-                        elif rec["kind"] == "round":
-                            # v141, case S14: first retry
-                            # the round together with its
-                            # coaxial cone transition as
-                            # one pair delete -- with both
-                            # gone the heal closes with
-                            # planes only. On success the
-                            # pair helper has logged it and
-                            # this rec is done.
-                            if self._pair_delete(
-                                    work, bodies, rec,
-                                    _cur, deleted_tags,
-                                    lines):
-                                continue
-                            # v142, case S14: two more
-                            # pair mechanisms before the
-                            # Blend type -- the reversed
-                            # presentation order, then the
-                            # sequential cone-first removal.
-                            # The v141 run showed the plain
-                            # pair refused without a trace;
-                            # every rung now logs its own
-                            # outcome (see _pair_delete).
-                            if self._pair_delete(
-                                    work, bodies, rec,
-                                    _cur, deleted_tags,
-                                    lines, rev=True):
-                                continue
-                            if self._seq_delete(
-                                    work, bodies, rec,
-                                    _cur, deleted_tags,
-                                    lines):
-                                continue
-                            # v200 (NEW-04 circle
-                            # regression, 2026-12-07):
-                            # a round with no coaxial
-                            # cone pair whose generic
-                            # delete fails is DEFERRED
-                            # to the second sweep, not
-                            # Blend-deleted on the spot.
-                            # On the left copy the
-                            # X-round's generic delete
-                            # failed while the filler
-                            # patch still sat beside it;
-                            # the immediate Blend-type
-                            # delete healed differently
-                            # and seven further faces
-                            # merged away (43 faces left
-                            # after deletes vs 50 on the
-                            # right copy), which broke
-                            # the corner chain restore.
-                            # After the chamfers/filler
-                            # are gone the second sweep
-                            # retries the generic delete
-                            # first -- the neighbourhood
-                            # change is the remedy, the
-                            # Blend type stays its last
-                            # rung. Cone-pair rounds keep
-                            # the proven S14 ladder below
-                            # unchanged.
-                            if "cone_tag" not in rec:
-                                kept_rounds.append(rec)
-                                lines.append(
-                                    "圆角 R{0:.3f} | 普通"
-                                    "删除失败，延后到第二"
-                                    "轮删除（邻面删净后重试"
-                                    "通用删除）| 中心 {1}"
-                                    .format(
-                                        rec["radius"],
-                                        ("{0:.2f}, {1:.2f}, "
-                                         "{2:.2f}".format(
-                                             _cc[0], _cc[1],
-                                             _cc[2]))
-                                        if _cc else "-"))
-                                continue
-                            # v140, case S14: the generic
-                            # heal refuses some blends
-                            # outright; retry once through
-                            # the 

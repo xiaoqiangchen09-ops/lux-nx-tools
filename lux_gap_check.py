@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
-"""火花位检查: 对话框先选原图实体, 再选缩放后实体,
-输入设定火花位, 逐面测距, 超差(容差0.002)报警."""
+"""火花位检查 v2 (2026-12-27): 对话框先选原图实体,
+再选缩放后实体, 输入设定火花位, 逐面测距,
+超差(容差0.002)报警.
+v2 修复 (GitHub 用户审查): AskFaceProps 法向是下标5
+(下标1是一阶导数, 旧版读错); AskStringInput 用
+Python 两参数签名并检查取消响应, 输入失败不再默认
+0.07/圆形继续; 取消选择时恢复原图显示."""
 import NXOpen
 import NXOpen.UF
 
@@ -21,6 +26,37 @@ def select_body(ui, prompt):
         return obj
     return None
 
+def ask_text(uf, ui, prompt, default):
+    """AskStringInput, Python binding: two arguments
+    (cue, default string); returns a tuple whose [0]
+    is the typed string and whose [2] is the response
+    code (3/5 = accepted, 1 = back, 2 = cancel).
+    Returns the typed string, or None on cancel /
+    back / any failure -- never a silent default."""
+    try:
+        ui.LockAccess()
+    except Exception:
+        pass
+    try:
+        ret = uf.Ui.AskStringInput(prompt, default)
+    except Exception:
+        return None
+    finally:
+        try:
+            ui.UnlockAccess()
+        except Exception:
+            pass
+    if isinstance(ret, (tuple, list)):
+        if len(ret) >= 3 and ret[2] not in (3, 5):
+            return None
+        txt = ret[0] if ret else None
+    else:
+        txt = ret
+    if txt is None:
+        return None
+    return str(txt).strip()
+
+
 def main():
     sess = NXOpen.Session.GetSession()
     uf = NXOpen.UF.UFSession.GetUFSession()
@@ -33,20 +69,41 @@ def main():
         orig.Blank()
     except Exception:
         pass
+    def _abort(msg):
+        # never leave the original body blanked
+        try:
+            orig.Unblank()
+        except Exception:
+            pass
+        lw.WriteLine(msg)
+        try:
+            ui.NXMessageBox.Show(
+                "火花位检查",
+                NXOpen.NXMessageBox.DialogType.Warning, msg)
+        except Exception:
+            pass
     scaled = select_body(ui, "选择缩放后实体")
     if scaled is None:
-        lw.WriteLine("已取消: 未选缩放图"); return
+        _abort("已取消: 未选缩放图, 原图已恢复显示")
+        return
+    txt = ask_text(uf, ui, "设定火花位 (如 0.07)", "0.07")
     try:
-        txt = uf.Ui.AskStringInput("设定火花位 (如 0.07)", "0.07", 20)
-        gap = abs(float(txt[-1] if isinstance(txt, (tuple, list)) else txt))
+        gap = abs(float(txt))
+        if gap <= 0:
+            raise ValueError("gap must be positive")
     except Exception:
-        gap = 0.07
+        _abort("已取消: 火花位输入无效 ({0!r}), "
+               "不按默认值继续检查".format(txt))
+        return
+    txt = ask_text(uf, ui, "缩放模式 0圆形 1方形 2球形", "0")
     try:
-        txt = uf.Ui.AskStringInput(
-            "缩放模式 0圆形 1方形 2球形", "0", 5)
-        mode = int(float(txt[-1] if isinstance(txt, (tuple, list)) else txt))
+        mode = int(float(txt))
+        if mode not in (0, 1, 2):
+            raise ValueError("mode out of range")
     except Exception:
-        mode = 0
+        _abort("已取消: 缩放模式输入无效 ({0!r}), "
+               "不按默认圆形继续检查".format(txt))
+        return
     mode_name = ["圆形", "方形", "球形"][mode if mode in (0,1,2) else 0]
     lw.WriteLine("=== 火花位检查 {0} GAP={1} TOL={2} ===".format(
         mode_name, gap, TOL))
@@ -71,7 +128,7 @@ def main():
                 _pr = uf.Modeling.AskFaceProps(
                     _f.Tag, [(_uv[0]+_uv[1])/2.0,
                              (_uv[2]+_uv[3])/2.0])
-                _n = _pr[1]
+                _n = _pr[5]  # unit normal; [1] is du
                 _l = sum(_x*_x for _x in _n) ** 0.5
                 return [_x/_l for _x in _n]
             _c = _centre(face)
@@ -148,7 +205,7 @@ def main():
             uv = uf.Modeling.AskFaceUvMinmax(face.Tag)
             props = uf.Modeling.AskFaceProps(
                 face.Tag, [(uv[0]+uv[1])/2.0, (uv[2]+uv[3])/2.0])
-            n = props[1]
+            n = props[5]  # unit normal; [1] is du
             ln = (n[0]**2 + n[1]**2 + n[2]**2) ** 0.5
             nx, ny = abs(n[0]/ln), abs(n[1]/ln)
             nz = abs(n[2]/ln)
