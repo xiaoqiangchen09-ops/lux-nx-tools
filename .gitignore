@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Assembled NX journal (rebuild with scripts/assemble_dialog.py)
+dist/
+
+# Runtime output
+lux_spark_gap_case_log.txt
+lux_spark_gap_conditions.json
+*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
